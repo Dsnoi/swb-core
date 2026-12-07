@@ -416,6 +416,7 @@ pub struct HandCard {
     pub granted_last_words: Vec<Ops>,
     pub effect_destroy_immunity: bool,
     pub last_words_removed: bool,
+    pub public_known: bool,
 }
 
 impl HandCard {
@@ -443,6 +444,7 @@ impl HandCard {
             granted_last_words: vec![],
             effect_destroy_immunity: false,
             last_words_removed: false,
+            public_known: false,
         }
     }
     pub fn current_cost(&self) -> i64 {

@@ -186,7 +186,10 @@ impl Engine {
         let snap = Val::Board(ObjRef::of(&entity));
         if self.p(owner).hand.len() < self.cfg.max_hand {
             let fused = entity.fused_material_ids().clone();
-            self.append_hand_card_fused(owner, DeckEntry::plain(def), entity.origin(), entity.source_origin(), &fused);
+            let hid = self.append_hand_card_fused(owner, DeckEntry::plain(def), entity.origin(), entity.source_origin(), &fused);
+            if let Some(hi) = self.find_hand_card(owner, hid) {
+                self.pm(owner).hand[hi].public_known = true;
+            }
             let mut ev = GameEvent::new(EventType::CardReturnedToHand, owner);
             ev.source_id = Some(eid);
             ev.metadata = dict! {"source" => snap.clone()};

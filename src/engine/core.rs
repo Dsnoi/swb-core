@@ -64,6 +64,8 @@ impl Engine {
         self.stabilizing = false;
         self.departed.clear();
         self.public_log = Default::default();
+        self.recorded_events.clear();
+        self.next_event_seq = 0;
         self.turn_end_invocation_turn = None;
         self.initialize_faiths();
         for pi in 0..2i64 {
@@ -876,6 +878,7 @@ impl Engine {
         c.fusion_used_turn = None;
         c.evolutions_while_in_hand = 0;
         c.union_burst_gauge_bonus = 0;
+        c.public_known = false;
         let mut ev = GameEvent::new(EventType::HandCardTransformed, pi);
         ev.source_id = Some(c.entity_id);
         ev.metadata = dict! {
