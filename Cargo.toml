@@ -11,7 +11,10 @@ name = "swb_core"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
+# `talloc`: install the thread-caching allocator in src/talloc.rs as the global
+# allocator. Turn default features off to use your own `#[global_allocator]`.
+default = ["talloc"]
+talloc = []
 python = ["dep:pyo3", "dep:numpy"]
 
 [dependencies]

@@ -176,8 +176,15 @@ impl Engine {
         let mut banish_replacements = 0;
         let batch_id = self.state.death_queue.len() as i64 + 1;
         for pi in 0..2i64 {
-            let snapshot: Vec<BoardCard> = self.p(pi).board.clone();
-            for (pos, entity) in snapshot.iter().enumerate() {
+            // Keep the original board positions while snapshotting only entities that will leave.
+            let snapshot: Vec<_> = self.p(pi).board.iter().enumerate().filter_map(|(pos, entity)| {
+                match entity {
+                    BoardCard::Unit(u) if u.health <= 0 => Some((pos, entity.clone())),
+                    BoardCard::Amulet(a) if a.pending_destroy => Some((pos, entity.clone())),
+                    _ => None,
+                }
+            }).collect();
+            for &(pos, ref entity) in &snapshot {
                 match entity {
                     BoardCard::Unit(u) if u.health <= 0 => {
                         let cause = match death_cause_get(&self.death_causes, u.entity_id) {

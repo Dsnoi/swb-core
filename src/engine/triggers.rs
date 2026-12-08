@@ -200,7 +200,7 @@ impl Engine {
     }
 
     fn listener_source_records(&self, ev: &GameEvent) -> Vec<Dict> {
-        if matches!(&ev.listener_sources, Some(v) if v.is_empty()) {
+        if matches!(&ev.listener_sources, Some(v) if v.is_empty()) || !rb().has_listener_event(ev.etype) {
             return vec![];
         }
         let active = if matches!(ev.etype, EventType::TurnStarted | EventType::TurnEnded) {
@@ -232,7 +232,7 @@ impl Engine {
                 }
             }
             for (zo, so, sub, eid, card) in zs {
-                if !card.has_listeners {
+                if !card.listens_to(ev.etype) {
                     continue;
                 }
                 let zone = match zo {
