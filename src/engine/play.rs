@@ -121,6 +121,7 @@ impl Engine {
             self.play_amulet(card, hand_origin, &fused_material_ids, hand_current_cost, mode_def, burst);
             return;
         }
+        let pre_play_cooperation = self.p(cp).cooperation;
         let uid = match self.summon_follower_to_board(cp, card, "play", None, hand_origin, hand_source_origin, &fused_material_ids) {
             Some(u) => u,
             None => illegal!("Board is full"),
@@ -175,6 +176,7 @@ impl Engine {
                 "suppress_fanfare" => suppress_fanfare,
                 "suppress_enhance" => suppress_enhance,
                 "auto_evolve" => auto_evolve,
+                "rally_override" => pre_play_cooperation,
             });
             return;
         }
@@ -191,6 +193,7 @@ impl Engine {
             suppress_fanfare,
             suppress_enhance,
             auto_evolve,
+            Some(pre_play_cooperation),
         );
     }
 
@@ -235,6 +238,7 @@ impl Engine {
             b("suppress_fanfare"),
             b("suppress_enhance"),
             b("auto_evolve"),
+            s.int("rally_override"),
         );
     }
 
@@ -253,6 +257,7 @@ impl Engine {
         suppress_fanfare: bool,
         suppress_enhance: bool,
         auto_evolve: bool,
+        rally_override: Option<i64>,
     ) {
         let e = match self.try_find_board_entity(unit_id) {
             Some(e) => e,
@@ -296,7 +301,10 @@ impl Engine {
             } else if !eff_mode.is_empty() {
                 label = "强化";
             }
-            self.start_effects(
+            // Rally (协作) on the played follower's own fanfare evaluates against
+            // the pre-play Rally snapshot (V07a/V07b: excludes both the follower
+            // itself and copies summoned earlier in the same fanfare).
+            let frame = self.queue_effects(
                 def,
                 Some(unit_id),
                 Ops::from(parts),
@@ -304,6 +312,8 @@ impl Engine {
                 label,
                 StartOpts { source_spellboost_count, source_cost: Some(source_cost), ..Default::default() },
             );
+            self.state.effect_stack[frame].rally_override = rally_override;
+            self.continue_effects();
         }
     }
 
@@ -335,6 +345,13 @@ impl Engine {
         ev.source_id = Some(source_entity_id);
         ev.metadata = md;
         self.emit(ev);
+        // Real-client verified (V22/V23): the +1 Spellboost from playing a spell
+        // applies to cards already in hand BEFORE the spell's own text resolves.
+        self.spellboost_pending = Some(1);
+        self.pending_spellboost_player = cp;
+        self.pending_spellboost_source_card_id = card.card_id;
+        self.pending_spellboost_source_entity_id = Some(source_entity_id);
+        self.try_spellboost_hand();
         let base_ops = rb().operations_for(card.card_id, Trigger::Play).clone();
         let mode_ops = mode_def.map_or_else(empty_ops, |m| m.operations.clone());
         let resolved_base =
@@ -369,11 +386,6 @@ impl Engine {
         f.hand_source_origin = Some(origin);
         f.hand_source_origin_parent = source_origin;
         self.continue_effects();
-        self.spellboost_pending = Some(1);
-        self.pending_spellboost_player = cp;
-        self.pending_spellboost_source_card_id = card.card_id;
-        self.pending_spellboost_source_entity_id = Some(source_entity_id);
-        self.try_spellboost_hand();
     }
 
     fn play_amulet(
@@ -477,12 +489,20 @@ impl Engine {
         ev.metadata = dict! {
             "card_id" => card.card_id,
             "card" => Val::Card(card),
+            // Accelerate (激奏) plays the follower as a spell for event filters.
+            "card_type" => "法术",
             "mode_id" => Val::Str(mode_def.mode_id.clone()),
             "base_cost" => card.cost,
             "source_cost" => source_cost,
             "cost_changed" => source_cost != card.cost,
         };
         self.emit(ev);
+        // Accelerate plays as a spell: apply play +1 Spellboost before text resolves.
+        self.spellboost_pending = Some(1);
+        self.pending_spellboost_player = cp;
+        self.pending_spellboost_source_card_id = card.card_id;
+        self.pending_spellboost_source_entity_id = Some(source_entity_id);
+        self.try_spellboost_hand();
         let fi = self.queue_effects(
             card,
             None,
@@ -496,11 +516,6 @@ impl Engine {
         f.hand_source_origin = Some(origin);
         f.hand_source_origin_parent = source_origin;
         self.continue_effects();
-        self.spellboost_pending = Some(1);
-        self.pending_spellboost_player = cp;
-        self.pending_spellboost_source_card_id = card.card_id;
-        self.pending_spellboost_source_entity_id = Some(source_entity_id);
-        self.try_spellboost_hand();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -626,6 +641,7 @@ impl Engine {
         c.event_source_entity_id = parent.event_source_entity_id;
         c.event_source_base_cost = parent.event_source_base_cost;
         c.attack_target_entity_id = parent.attack_target_entity_id;
+        c.rally_override = parent.rally_override;
         c.distributed_value = distributed_value.unwrap_or(parent.distributed_value);
         let keys: Vec<Str> =
             parent.target_bindings.iter().filter(|(_, ids)| !ids.is_empty()).map(|(k, _)| k.clone()).collect();

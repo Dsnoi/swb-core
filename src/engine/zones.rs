@@ -161,7 +161,7 @@ impl Engine {
                 live.push(o.oid);
             }
         }
-        for d in [&self.suspended_action_state, &self.suspended_event_state].into_iter().flatten() {
+        for d in self.suspended_action_state.iter().chain(&self.suspended_event_stack) {
             d.0.iter().for_each(|(_, v)| walk(v, &mut live));
         }
         for (_, d) in self.listener_batches.iter().chain(self.emblem_batches.iter()).chain(self.emblem_expiration_batches.iter()) {
@@ -317,6 +317,7 @@ impl Engine {
         if let Some(m) = entry.mods {
             c.cost_modifiers.extend(m.cost_modifiers);
             c.stat_modifiers.extend(m.stat_modifiers);
+            c.spellboost_count += m.spellboost_count;
         }
         let p = self.pm(pi);
         p.hand.push(c);
@@ -604,7 +605,7 @@ impl Engine {
             EventType::CardFused => {
                 let mut r = rec("card_fused");
                 r.card_id = md.get("fusion_card_id").and_then(|v| v.as_int());
-                r.card_public = false;
+                r.card_public = true;
                 r.amount = Some(ev.amount);
                 r
             }
