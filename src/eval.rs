@@ -24,6 +24,7 @@ pub struct EvalContext<'a> {
     pub listener_activation_count: i64,
     pub event_source_entity_id: Option<i64>,
     pub event_source_base_cost: Option<i64>,
+    pub event_board_cost_match: Option<bool>,
     pub source_snapshot: Option<&'a SourceStateSnapshot>,
     pub target_snapshot: Option<&'a BoundTargetSnapshot>,
     pub bound_target_snapshots: Option<&'a [(Str, Vec<BoundTargetSnapshot>)]>,
@@ -53,6 +54,7 @@ impl<'a> EvalContext<'a> {
             listener_activation_count: 0,
             event_source_entity_id: None,
             event_source_base_cost: None,
+            event_board_cost_match: None,
             source_snapshot: None,
             target_snapshot: None,
             bound_target_snapshots: None,
@@ -176,7 +178,17 @@ pub fn ability_value_in(def: Card, keyword: &str) -> bool {
     }
 }
 
-fn board_filter_def(f: &BoardFilter, card: Card) -> bool {
+pub(crate) const DEPARTED_TYPE_ID: i64 = 6;
+const DEPARTED_TYPE_NAME: &str = "亡者";
+
+fn type_filter_matches(card: Card, departed_added: bool, id: Option<i64>, name: Option<&str>, exclude: Option<&str>) -> bool {
+    let printed_name: &str = &card.tribe_name;
+    let includes = |tid: i64, tname: &str| id.is_none_or(|i| i == tid) && name.is_none_or(|n| n == tname);
+    (includes(card.tribe_id, printed_name) || (departed_added && includes(DEPARTED_TYPE_ID, DEPARTED_TYPE_NAME)))
+        && exclude.is_none_or(|n| n != printed_name && (!departed_added || n != DEPARTED_TYPE_NAME))
+}
+
+fn board_filter_def(f: &BoardFilter, card: Card, departed_added: bool) -> bool {
     f.card_type.as_ref().map_or(true, |t| **t == *card.card_type)
         && f.class_id.map_or(true, |c| c == card.class_id)
         && f.class_name.as_ref().map_or(true, |c| **c == *card.class_name)
@@ -184,20 +196,18 @@ fn board_filter_def(f: &BoardFilter, card: Card) -> bool {
         && f.cost_max.map_or(true, |c| card.cost <= c)
         && f.card_id.map_or(true, |c| c == card.card_id)
         && f.card_name.as_ref().map_or(true, |n| **n == *card.name)
-        && f.tribe_id.map_or(true, |t| t == card.tribe_id)
-        && f.tribe_name.as_ref().map_or(true, |t| **t == *card.tribe_name)
-        && f.exclude_tribe_name.as_ref().map_or(true, |t| **t != *card.tribe_name)
+        && type_filter_matches(card, departed_added, f.tribe_id, f.tribe_name.as_deref(), f.exclude_tribe_name.as_deref())
 }
 
 pub fn board_filter_matches_card(f: &BoardFilter, card: Card) -> bool {
-    board_filter_def(f, card) && f.keyword.as_ref().map_or(true, |k| ability_value_in(card, k))
+    board_filter_def(f, card, false) && f.keyword.as_ref().map_or(true, |k| ability_value_in(card, k))
 }
 
 pub fn board_filter_matches_entity(f: &BoardFilter, e: &BoardCard) -> bool {
-    if !board_filter_def(f, e.definition()) {
+    let unit = e.as_unit();
+    if !board_filter_def(f, e.definition(), unit.is_some_and(|u| u.departed_type_added)) {
         return false;
     }
-    let unit = e.as_unit();
     if let Some(k) = &f.keyword {
         match unit {
             Some(u) if u.has_keyword(k) => {}
@@ -242,9 +252,11 @@ pub fn board_filter_matches_entity(f: &BoardFilter, e: &BoardCard) -> bool {
 /// `EventCardFilter.matches(definition, event_source, event_keywords, ...)`.
 /// `source_cost`: `getattr(event_source, "current_cost", definition.cost)`;
 /// `source_kw`: `has_keyword` of the event source if it has one.
+#[derive(Default)]
 pub struct EventSourceView<'a> {
     pub current_cost: Option<i64>,
     pub has_keyword: Option<&'a dyn Fn(&str) -> bool>,
+    pub departed_type_added: bool,
 }
 
 pub fn event_filter_matches(
@@ -263,8 +275,7 @@ pub fn event_filter_matches(
     if !(f.card_type.as_ref().map_or(true, |t| **t == *def.card_type)
         && f.class_id.map_or(true, |c| c == def.class_id)
         && f.class_name.as_ref().map_or(true, |c| **c == *def.class_name)
-        && f.tribe_id.map_or(true, |t| t == def.tribe_id)
-        && f.tribe_name.as_ref().map_or(true, |t| **t == *def.tribe_name)
+        && type_filter_matches(def, source.departed_type_added, f.tribe_id, f.tribe_name.as_deref(), f.exclude_tribe_name.as_deref())
         && f.cost_min.map_or(true, |c| def.cost >= c)
         && f.cost_max.map_or(true, |c| def.cost <= c)
         && (f.current_costs.is_empty() || f.current_costs.contains(&current_cost))
@@ -493,12 +504,13 @@ pub fn evaluate_condition(cond: &Condition, ctx: Option<&EvalContext>) -> bool {
             distinct_entered_follower_count(ctx, cond.card_filter.as_ref()) >= cond.value
         }
         C::ControllerEnteredFollowerCountAtLeast => entered_follower_count(ctx, cond.card_filter.as_ref()) >= cond.value,
-        C::BoardHasOtherCardWithEventSourceBaseCost => match ctx.event_source_base_cost {
-            None => false,
-            Some(c) => ctx.players.iter().any(|p| {
-                p.board.iter().any(|e| Some(e.entity_id()) != ctx.event_source_entity_id && e.definition().cost == c)
-            }),
-        },
+        C::BoardHasOtherCardWithEventSourceBaseCost => ctx.event_board_cost_match.unwrap_or_else(|| {
+            ctx.event_source_base_cost.is_some_and(|c| {
+                ctx.players.iter().any(|p| {
+                    p.board.iter().any(|e| Some(e.entity_id()) != ctx.event_source_entity_id && e.definition().cost == c)
+                })
+            })
+        }),
         C::TargetHasLastWords => target.map_or(false, entity_has_last_words),
         C::Compare => {
             let left = evaluate_expression(cond.left.as_deref(), Some(ctx));
@@ -514,6 +526,10 @@ pub fn evaluate_condition(cond: &Condition, ctx: Option<&EvalContext>) -> bool {
             }
         }
         C::ListenerActivationCountEquals => ctx.listener_activation_count == cond.value,
+        C::ListenerThreeStepPhaseEquals => {
+            let count = ctx.listener_activation_count;
+            count > 0 && (count - 1) % 3 + 1 == cond.value
+        }
         C::TargetAttackAtMost => target_unit.map_or(false, |u| u.attack <= cond.value),
         C::TargetAttackAtLeast => target_unit.map_or(false, |u| u.attack >= cond.value),
         C::TargetHealthAtMost => target_unit.map_or(false, |u| u.health <= cond.value),
@@ -683,11 +699,20 @@ pub fn evaluate_expression(expr: Option<&ValueExpression>, ctx: Option<&EvalCont
         E::ControllerClues => player.clues(),
         E::OpponentClues => opponent.clues(),
         E::ControllerPlayedDistinctBaseCostCount => {
+            let mut overrides = player.played_original_costs.iter().peekable();
             let mut costs: Vec<i64> = player
                 .played_cards
                 .iter()
-                .filter(|d| expr.card_filter.as_ref().map_or(true, |f| hand_filter_matches_card(f, d)))
-                .map(|d| d.cost)
+                .enumerate()
+                .filter_map(|(index, d)| {
+                    let cost = overrides
+                        .next_if(|&&(i, _)| i == index)
+                        .map_or(d.cost, |&(_, c)| c);
+                    expr.card_filter
+                        .as_ref()
+                        .map_or(true, |f| hand_filter_matches_def(f, d, cost))
+                        .then_some(cost)
+                })
                 .collect();
             costs.sort_unstable();
             costs.dedup();

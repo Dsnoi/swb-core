@@ -6,6 +6,12 @@ use crate::dict;
 use crate::illegal;
 use crate::val::Val;
 
+const GILDARIA_CARD_ID: i64 = 10224110;
+const ANATHEMA_GILDARIA_CARD_ID: i64 = 10724110;
+const SUPREMACY_CARD_ID: i64 = 10301310;
+const RUNE_ABYSS_CARD_ID: i64 = 90034330;
+pub(super) const RUNE_ABYSS_PLAY_FAITH: &str = "rune_abyss_play_faith";
+
 #[derive(Default, Clone)]
 pub struct StartOpts {
     pub move_source_to_graveyard: bool,
@@ -121,6 +127,9 @@ impl Engine {
             self.play_amulet(card, hand_origin, &fused_material_ids, hand_current_cost, mode_def, burst);
             return;
         }
+        // Cygames set 10002 FAQ: Gildaria's Rally 20 Fanfare checks before she enters.
+        let gildaria_prior_rally = matches!(card.card_id, GILDARIA_CARD_ID | ANATHEMA_GILDARIA_CARD_ID)
+            .then(|| self.p(cp).cooperation);
         let uid = match self.summon_follower_to_board(cp, card, "play", None, hand_origin, hand_source_origin, &fused_material_ids) {
             Some(u) => u,
             None => illegal!("Board is full"),
@@ -157,12 +166,26 @@ impl Engine {
             "mode_id" => Val::Str(mode_id.clone()),
         };
         self.emit(ev);
-        self.resolve_event_queue();
         let mode_operations = mode_def.map_or_else(empty_ops, |m| m.operations.clone());
         let replace_base = mode_def.map_or(false, |m| m.replace_base_operations);
+        let has_fanfare = !suppress_fanfare
+            && !replace_base
+            && !burst.replaces_base
+            && !self.fanfare_operations(uid).is_empty();
+        let entry_listeners = if has_fanfare {
+            self.defer_opposing_board_entry_listeners()
+        } else {
+            None
+        };
+        let ajura_crest = if has_fanfare && card.card_id == AJURA_CARD_ID {
+            self.defer_ajura_entry_crest(cp)
+        } else {
+            None
+        };
+        self.resolve_event_queue();
         if self.state.pending_choice.is_some() {
             self.suspended_action = Some("play_follower");
-            self.suspended_action_state = Some(dict! {
+            let mut state = dict! {
                 "unit_id" => uid,
                 "mode_operations" => Val::Ops(mode_operations),
                 "replace_base_operations" => replace_base,
@@ -175,10 +198,20 @@ impl Engine {
                 "suppress_fanfare" => suppress_fanfare,
                 "suppress_enhance" => suppress_enhance,
                 "auto_evolve" => auto_evolve,
-            });
+            };
+            if let Some(event) = entry_listeners {
+                state.set("entry_listeners", Val::Event(event));
+            }
+            if let Some(event) = ajura_crest {
+                state.set("ajura_crest", Val::Event(event));
+            }
+            if let Some(rally) = gildaria_prior_rally {
+                state.set("gildaria_prior_rally", rally);
+            }
+            self.suspended_action_state = Some(state);
             return;
         }
-        self.finish_follower_play(
+        self.finish_follower_play_with_rally(
             uid,
             mode_operations,
             replace_base,
@@ -191,10 +224,21 @@ impl Engine {
             suppress_fanfare,
             suppress_enhance,
             auto_evolve,
+            gildaria_prior_rally,
+            ajura_crest,
         );
+        self.suspend_played_entry_listeners(entry_listeners);
     }
 
-    pub fn finish_follower_play_from_state(&mut self, s: Dict) {
+    pub fn finish_follower_play_from_state(&mut self, mut s: Dict) {
+        let entry_listeners = match s.remove("entry_listeners") {
+            Some(Val::Event(event)) => Some(event),
+            _ => None,
+        };
+        let ajura_crest = match s.remove("ajura_crest") {
+            Some(Val::Event(event)) => Some(event),
+            _ => None,
+        };
         let ops = |k: &str| match s.get(k) {
             Some(Val::Ops(o)) => o.clone(),
             _ => empty_ops(),
@@ -222,7 +266,7 @@ impl Engine {
                 .collect(),
             _ => vec![],
         };
-        self.finish_follower_play(
+        self.finish_follower_play_with_rally(
             s.int("unit_id").unwrap(),
             ops("mode_operations"),
             b("replace_base_operations"),
@@ -235,7 +279,46 @@ impl Engine {
             b("suppress_fanfare"),
             b("suppress_enhance"),
             b("auto_evolve"),
+            s.int("gildaria_prior_rally"),
+            ajura_crest,
         );
+        self.suspend_played_entry_listeners(entry_listeners);
+    }
+
+    fn suspend_played_entry_listeners(&mut self, event: Option<Box<GameEvent>>) {
+        if let Some(event) = event {
+            // Action resumption waits for the Fanfare's choices and drains its events first.
+            self.suspended_action = Some("play_follower_entry_listeners");
+            self.suspended_action_state = Some(dict! {"event" => Val::Event(event)});
+        }
+    }
+
+    fn supremacy_play_ops(&self, controller: i64, base: &Ops) -> Ops {
+        // Capture the FAQ predicate before the draw, without reordering the refund.
+        let mut seen = std::collections::HashSet::new();
+        let singleton = self
+            .p(controller)
+            .deck
+            .iter()
+            .all(|entry| seen.insert(entry.card.card_id));
+        let mut ops = base.to_vec();
+        for op in &mut ops {
+            if op.kind != EffectKind::RestoreMana
+                || !matches!(op.conditions.as_slice(), [c] if c.ctype == ConditionType::ControllerDeckHasNoDuplicates)
+            {
+                continue;
+            }
+            let mut checked_op = (**op).clone();
+            let predicate = &mut checked_op.conditions[0];
+            predicate.ctype = if singleton {
+                ConditionType::Always
+            } else {
+                ConditionType::Any
+            };
+            predicate.conditions.clear(); // An empty Any is false.
+            *op = OpRef::new(checked_op);
+        }
+        Ops::from(ops)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -253,6 +336,42 @@ impl Engine {
         suppress_fanfare: bool,
         suppress_enhance: bool,
         auto_evolve: bool,
+    ) {
+        self.finish_follower_play_with_rally(
+            unit_id,
+            mode_operations,
+            replace_base_operations,
+            burst_operations,
+            burst_metadata,
+            burst_gauge,
+            burst_replaces_base_operations,
+            source_spellboost_count,
+            source_cost,
+            suppress_fanfare,
+            suppress_enhance,
+            auto_evolve,
+            None,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_follower_play_with_rally(
+        &mut self,
+        unit_id: i64,
+        mode_operations: Ops,
+        replace_base_operations: bool,
+        burst_operations: Ops,
+        burst_metadata: &[(&'static str, i64)],
+        burst_gauge: i64,
+        burst_replaces_base_operations: bool,
+        source_spellboost_count: i64,
+        source_cost: i64,
+        suppress_fanfare: bool,
+        suppress_enhance: bool,
+        auto_evolve: bool,
+        gildaria_prior_rally: Option<i64>,
+        ajura_crest: Option<Box<GameEvent>>,
     ) {
         let e = match self.try_find_board_entity(unit_id) {
             Some(e) => e,
@@ -281,6 +400,44 @@ impl Engine {
         let base: Ops = if replace_base_operations || burst_replaces_base_operations { empty_ops() } else { fanfare };
         let eff_mode: Ops = if suppress_enhance { empty_ops() } else { mode_operations };
         let mut parts: Vec<OpRef> = base.to_vec();
+        if let Some(rally) = gildaria_prior_rally.filter(|_| def.card_id == GILDARIA_CARD_ID) {
+            for op in &mut parts {
+                if op.kind != EffectKind::SuperEvolveUnit || op.target != TargetKind::SelfTarget {
+                    continue;
+                }
+                let [condition] = op.conditions.as_slice() else { continue };
+                if condition.ctype != ConditionType::ControllerCooperationAtLeast || condition.value != 20 {
+                    continue;
+                }
+                // Resolve just this predicate; keep the original frame and operation order.
+                let mut checked_op = (**op).clone();
+                let predicate = &mut checked_op.conditions[0];
+                predicate.ctype = if rally >= condition.value { ConditionType::Always } else { ConditionType::Any };
+                predicate.conditions.clear(); // An empty Any is false.
+                *op = OpRef::new(checked_op);
+            }
+        }
+        // Private exact-print trial: only the crest-and-evolve Fanfare uses pre-entry Rally.
+        if let Some(rally) = gildaria_prior_rally.filter(|_| def.card_id == ANATHEMA_GILDARIA_CARD_ID) {
+            for op in &mut parts {
+                let [condition] = op.conditions.as_slice() else { continue };
+                let [crest, evolve] = op.then_operations.as_ref() else { continue };
+                if op.kind != EffectKind::Conditional
+                    || condition.ctype != ConditionType::ControllerCooperationAtLeast
+                    || condition.value != 20
+                    || crest.kind != EffectKind::GainEmblem
+                    || evolve.kind != EffectKind::EvolveUnit
+                    || evolve.target != TargetKind::SelfTarget
+                {
+                    continue;
+                }
+                let mut checked = (**op).clone();
+                let predicate = &mut checked.conditions[0];
+                predicate.ctype = if rally >= 20 { ConditionType::Always } else { ConditionType::Any };
+                predicate.conditions.clear();
+                *op = OpRef::new(checked);
+            }
+        }
         parts.extend(burst_operations.iter().cloned());
         parts.extend(eff_mode.iter().cloned());
         if auto_evolve {
@@ -296,14 +453,24 @@ impl Engine {
             } else if !eff_mode.is_empty() {
                 label = "强化";
             }
-            self.start_effects(
+            let fi = self.queue_effects(
                 def,
                 Some(unit_id),
                 Ops::from(parts),
                 cp,
                 label,
-                StartOpts { source_spellboost_count, source_cost: Some(source_cost), ..Default::default() },
+                StartOpts {
+                    source_spellboost_count,
+                    source_cost: Some(source_cost),
+                    ..Default::default()
+                },
             );
+            if let Some(event) = ajura_crest {
+                let frame = &mut self.state.effect_stack[fi];
+                frame.decision_meta.set("ajura_crest", Val::Event(event));
+                frame.decision_meta.set("ajura_pings", Val::List(vec![]));
+            }
+            self.continue_effects();
         }
     }
 
@@ -321,6 +488,14 @@ impl Engine {
         burst: Burst,
     ) {
         let cp = self.current_player();
+        // The FAQ counts Faith at play, before Abyss's own Fiend can advance it.
+        let abyss_play_faith = (card.card_id == RUNE_ABYSS_CARD_ID).then(|| {
+            self.p(cp)
+                .faiths
+                .iter()
+                .find(|f| &**f.faith_id() == "eld_crystals")
+                .map_or(0, |f| f.value)
+        });
         let mut md = dict! {
             "card_id" => card.card_id,
             "card" => Val::Card(card),
@@ -335,7 +510,12 @@ impl Engine {
         ev.source_id = Some(source_entity_id);
         ev.metadata = md;
         self.emit(ev);
-        let base_ops = rb().operations_for(card.card_id, Trigger::Play).clone();
+        let base_ops = rb().operations_for(card.card_id, Trigger::Play);
+        let base_ops = if card.card_id == SUPREMACY_CARD_ID {
+            self.supremacy_play_ops(cp, base_ops)
+        } else {
+            base_ops.clone()
+        };
         let mode_ops = mode_def.map_or_else(empty_ops, |m| m.operations.clone());
         let resolved_base =
             if burst.replaces_base || mode_def.map_or(false, |m| m.replace_base_operations) { empty_ops() } else { base_ops };
@@ -368,6 +548,9 @@ impl Engine {
         f.hand_source_entity_id = Some(source_entity_id);
         f.hand_source_origin = Some(origin);
         f.hand_source_origin_parent = source_origin;
+        if let Some(faith) = abyss_play_faith {
+            f.decision_meta.set(RUNE_ABYSS_PLAY_FAITH, faith);
+        }
         self.continue_effects();
         self.spellboost_pending = Some(1);
         self.pending_spellboost_player = cp;
@@ -482,7 +665,7 @@ impl Engine {
             "source_cost" => source_cost,
             "cost_changed" => source_cost != card.cost,
         };
-        self.emit(ev);
+        self.emit_with_played_original_cost(ev, Some(mode_def.cost));
         let fi = self.queue_effects(
             card,
             None,
@@ -625,6 +808,7 @@ impl Engine {
         c.listener_activation_count = parent.listener_activation_count;
         c.event_source_entity_id = parent.event_source_entity_id;
         c.event_source_base_cost = parent.event_source_base_cost;
+        c.event_board_cost_match = parent.event_board_cost_match;
         c.attack_target_entity_id = parent.attack_target_entity_id;
         c.distributed_value = distributed_value.unwrap_or(parent.distributed_value);
         let keys: Vec<Str> =

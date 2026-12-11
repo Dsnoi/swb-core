@@ -91,6 +91,9 @@ fn key(env: &Env, viewer: Option<i64>) -> u64 {
                     u.health.hash(&mut h);
                     u.max_health.hash(&mut h);
                     u.can_attack.hash(&mut h);
+                    if u.waiting_after_transform {
+                        "waiting_after_transform".hash(&mut h);
+                    }
                     u.attacks_remaining.hash(&mut h);
                     u.evolved.hash(&mut h);
                     u.super_evolved.hash(&mut h);

@@ -37,6 +37,8 @@ pub struct LiveUnit {
     pub can_attack: Option<bool>,
     #[serde(default)]
     pub summoned_this_turn: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting_after_transform: bool,
     /// Already used its attack this turn.
     #[serde(default)]
     pub attacked: bool,
@@ -180,6 +182,9 @@ pub struct LiveSide {
     pub graveyard: Vec<i64>,
     #[serde(default)]
     pub played: Vec<i64>,
+    /// Ascending (index in played, original Accelerate cost) overrides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub played_original_costs: Vec<(usize, i64)>,
     /// Followers that entered this side's board this game, in order, including
     /// summons. Nothing else in the snapshot records entry history, so effects
     /// that count "followers entered this game" rebuild from zero without it.
@@ -258,23 +263,26 @@ fn make_unit(env: &mut Env, u: &LiveUnit) -> Result<BoardCard, String> {
     }
     unit.barrier_charges = match u.barrier {
         Some(b) => b,
-        None if unit.has_rt(Rt::Barrier) => 1,
+        None if unit.unmasked_by_barrier_charges_rt() & Rt::Barrier.bit() != 0 => 1,
         None => 0,
     };
     unit.ambush_active = u.ambush.unwrap_or_else(|| unit.has_rt(Rt::Ambush) && !u.attacked);
     unit.summoned_this_turn = u.summoned_this_turn;
+    if u.waiting_after_transform {
+        unit.wait_after_board_transform();
+    }
     let storm = unit.has_rt(Rt::Storm);
     let rush = unit.has_rt(Rt::Rush);
     // A follower that entered this turn without Storm attacks followers only
     // (Rush, or evolved the turn it was played).
     let (can, rush_only) = match u.can_attack {
-        _ if u.attacked => (false, false),
+        _ if u.attacked || u.waiting_after_transform => (false, false),
         Some(v) => (v, v && u.summoned_this_turn && !storm),
         None if !u.summoned_this_turn || storm => (true, false),
         None if rush || u.evolved || u.super_evolved => (true, true),
         None => (false, false),
     };
-    unit.can_attack = can;
+    unit.set_attack_ready(can);
     unit.rush_only = match u.leader_attack {
         Some(v) => can && !v,
         None => rush_only,
@@ -344,6 +352,21 @@ fn apply_side(env: &mut Env, pi: i64, s: &LiveSide, viewer: bool, turn: i64) -> 
         graveyard.push(GraveyardCard::new(c, eid, pi, k as i64 + 1, "live", false, CardOrigin::Deck, false, None));
     }
     let played = ids(&s.played)?;
+    let mut previous = None;
+    for &(index, cost) in &s.played_original_costs {
+        let valid = played.get(index).is_some_and(|c| {
+            cost >= 0
+                && cost != c.cost
+                && bundle()
+                    .modes_for(c.card_id)
+                    .iter()
+                    .any(|m| m.is_accelerate() && m.cost == cost)
+        });
+        if !valid || previous.is_some_and(|i| i >= index) {
+            return Err(format!("invalid played original cost override at index {index}"));
+        }
+        previous = Some(index);
+    }
     let entered = ids(&s.entered)?;
     let mut emblems = Vec::new();
     for (index, item) in s.emblems.iter().enumerate() {
@@ -389,6 +412,7 @@ fn apply_side(env: &mut Env, pi: i64, s: &LiveSide, viewer: bool, turn: i64) -> 
     p.deck = deck.into_iter().map(DeckEntry::plain).collect();
     p.graveyard = graveyard.into();
     p.played_cards = played.into();
+    p.played_original_costs = s.played_original_costs.clone().into();
     p.next_emblem_sequence = emblems.len() as i64 + 1;
     p.emblems = emblems;
     p.health = s.hp;
@@ -464,6 +488,7 @@ fn view_board(b: &BoardCard, turn: i64) -> LiveBoard {
                 max_hp: Some(u.max_health),
                 can_attack: Some(u.can_attack && u.attacks_remaining > 0),
                 summoned_this_turn: u.summoned_this_turn,
+                waiting_after_transform: u.waiting_after_transform,
                 attacked: u.attacks_remaining <= 0,
                 evolved: u.evolved,
                 super_evolved: u.super_evolved,
@@ -562,6 +587,7 @@ pub fn view(env: &Env, viewer: i64, seed: u64) -> LiveSpec {
             revealed: if me { vec![] } else { expand(&revealed(env, pi)) },
             graveyard: p.graveyard.iter().map(|g| g.definition.card_id).collect(),
             played: p.played_cards.iter().map(|c| c.card_id).collect(),
+            played_original_costs: p.played_original_costs.to_vec(),
             entered: env.core.state.follower_entries.iter()
                 .filter(|r| r.owner == pi)
                 .map(|r| r.definition.card_id)

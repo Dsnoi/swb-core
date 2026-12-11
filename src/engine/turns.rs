@@ -78,12 +78,18 @@ impl Engine {
     pub fn resume_end_turn(&mut self, st: Dict) {
         self.suspended_action = None;
         self.suspended_action_state = None;
+        if self.terminated() {
+            self.abort_last_words_deferral();
+            return;
+        }
         let pi = st.int("player_index").unwrap();
         let phase = st.get("phase").and_then(|v| v.as_str()).unwrap_or("records").to_string();
         match phase.as_str() {
             "records" => self.continue_turn_end_records(pi, list_of(&st, "remaining_records")),
+            "invocation" => self.finish_turn_end_invocation(pi),
             "last_words" => self.finish_turn_end_timing(pi),
             "transition" => self.complete_end_turn_transition(pi),
+            "turn_limit" => self.finish_turn_limit(pi),
             _ => illegal!("Unknown turn-end resume phase: {phase}"),
         }
     }
@@ -101,6 +107,7 @@ impl Engine {
         let d = e.definition();
         let u = e.as_unit();
         SourceStateSnapshot {
+            turn_end_follower_oid: None,
             entity_id: e.entity_id(),
             controller: owner,
             card_id: d.card_id,
@@ -145,7 +152,7 @@ impl Engine {
         let timing = if owner == ending { TurnEndDestroyTiming::OwnerTurn } else { TurnEndDestroyTiming::OpponentTurn };
         if let BoardCard::Unit(u) = e {
             for g in &u.granted_turn_end_abilities {
-                if g.timing == timing {
+                if timing_bit(g.timing) & timing_bit(timing) != 0 {
                     ops.extend(g.operations.iter().cloned());
                 }
             }
@@ -164,12 +171,13 @@ impl Engine {
         ents.extend(self.p(1 - ending).board.iter().filter(|e| e.is_unit()).map(|e| (1 - ending, e)));
         let mut out = vec![];
         for (owner, e) in ents {
-            let snap = Self::source_snapshot_from_board_card(e, owner);
+            let mut snap = Self::source_snapshot_from_board_card(e, owner);
             let raw = self.turn_end_operations(e, owner, ending);
             let ops = self.freeze_timing_operations(&raw, owner, e.entity_id(), &snap);
             if ops.is_empty() {
                 continue;
             }
+            snap.turn_end_follower_oid = e.as_unit().map(|u| u.oid);
             out.push(rec_dict(e.definition(), e.entity_id(), owner, ops, snap));
         }
         out
@@ -190,6 +198,25 @@ impl Engine {
                 return;
             }
         }
+        // End records have freed their slots, but their Last Words still wait.
+        if self.invoke_turn_end_cards(pi) {
+            self.finish_turn_end_invocation(pi);
+        } else {
+            self.finish_turn_end_timing(pi);
+        }
+    }
+
+    fn finish_turn_end_invocation(&mut self, pi: i64) {
+        self.resolve_event_queue();
+        self.stabilize();
+        if self.terminated() {
+            self.abort_last_words_deferral();
+            return;
+        }
+        if self.state.pending_choice.is_some() {
+            self.suspend_turn_end(pi, "invocation", None);
+            return;
+        }
         self.finish_turn_end_timing(pi);
     }
 
@@ -208,13 +235,14 @@ impl Engine {
 
     /// `_invoke_turn_end_cards`: deck-zone Invocation checked at the end of
     /// the owner's turn, once per card id and at most once per turn number.
-    fn invoke_turn_end_cards(&mut self, pi: i64) {
+    fn invoke_turn_end_cards(&mut self, pi: i64) -> bool {
         if self.turn_end_invocation_turn == Some(self.turn()) {
-            return;
+            return false;
         }
         self.turn_end_invocation_turn = Some(self.turn());
         let snapshot: Vec<DeckEntry> = self.p(pi).deck.iter().rev().cloned().collect();
         let mut seen: Vec<i64> = vec![];
+        let mut invoked = false;
         for entry in snapshot {
             let cid = entry.card.card_id;
             let turn_end = rb().invocation_for(cid).map_or(false, |d| d.trigger == Trigger::TurnEnd);
@@ -236,12 +264,13 @@ impl Engine {
             if self.summon_follower_to_board(pi, entry.card, "invocation", None, CardOrigin::Deck, None, &[]).is_none() {
                 illegal!("Invocation failed after board-space validation");
             }
+            invoked = true;
         }
+        invoked
     }
 
     fn complete_end_turn_transition(&mut self, pi: i64) {
         self.expire_modifiers(ModifierDuration::UntilEndOfTurn, pi);
-        self.invoke_turn_end_cards(pi);
         self.stabilize();
         if self.terminated() {
             return;
@@ -254,6 +283,11 @@ impl Engine {
         let mut ev = GameEvent::new(EventType::TurnEnded, pi);
         ev.metadata = dict! {"cards_played_this_turn" => self.p(pi).cards_played_this_turn};
         self.emit(ev);
+        if pi != self.state.first_player && self.p(pi).turns_started == 40 {
+            // Resolve terminal listeners while the ending turn's state is still intact.
+            self.finish_turn_limit(pi);
+            return;
+        }
         let p = self.pm(pi);
         p.cards_played_this_turn = 0;
         p.follower_attacks_this_turn = 0;
@@ -270,6 +304,25 @@ impl Engine {
         self.start_turn(cp);
     }
 
+    fn finish_turn_limit(&mut self, pi: i64) {
+        self.resolve_event_queue();
+        self.stabilize();
+        if self.terminated() {
+            return;
+        }
+        if self.state.pending_choice.is_some() {
+            self.suspend_turn_end(pi, "turn_limit", None);
+            return;
+        }
+        self.state.winner = None;
+        self.state.phase = Phase::Finished;
+        self.state.end_reason = Some("turn_limit");
+        let mut ev = GameEvent::new(EventType::GameEnded, pi);
+        ev.metadata = dict! {"winner" => self.state.winner, "cause" => "turn_limit"};
+        self.emit(ev);
+        self.resolve_event_queue();
+    }
+
     // ------------------------------------------------------------ start turn
 
     pub fn start_turn(&mut self, pi: i64) {
@@ -282,7 +335,8 @@ impl Engine {
         self.expire_modifiers(ModifierDuration::UntilStartOfNextTurn, pi);
         for entity in &mut self.pm(pi).board {
             if let BoardCard::Unit(u) = entity {
-                u.can_attack = true;
+                u.waiting_after_transform = false;
+                u.set_attack_ready(true);
                 u.attacks_remaining = u.attacks_per_turn();
                 u.rush_only = false;
                 u.summoned_this_turn = false;
@@ -330,36 +384,49 @@ impl Engine {
         p.amulets_activated_this_turn.clear();
         p.max_mana = max_mana.min(p.max_mana + 1);
         p.mana = p.max_mana;
+        // Only amulets already on the field are due for this turn's tick.
+        let amulets: Vec<i64> = self
+            .p(pi)
+            .board
+            .iter()
+            .filter_map(|e| e.as_amulet())
+            .filter(|a| a.countdown.is_some())
+            .map(|a| a.entity_id)
+            .collect();
         self.begin_last_words_deferral();
-        self.tick_countdowns(pi);
         self.tick_emblem_countdowns(pi);
         if self.terminated() {
             self.abort_last_words_deferral();
             return;
         }
         if self.state.pending_choice.is_some() {
-            self.suspend_start_turn(pi, "collect_timing", None, None, None);
+            self.suspend_start_countdowns(pi, "owner_start_crests", &amulets);
             return;
         }
-        self.continue_start_turn_after_countdowns(pi);
+        self.continue_start_turn_crests(pi, &amulets);
     }
 
-    fn continue_start_turn_after_countdowns(&mut self, pi: i64) {
-        let board_records = self.collect_turn_start_records(pi);
-        let inv: Vec<i64> = self
-            .turn_start_invocation_candidates(pi)
-            .into_iter()
-            .filter(|&c| self.invocation_conditions_met(pi, c))
-            .collect();
+    fn continue_start_turn_crests(&mut self, pi: i64, amulets: &[i64]) {
         self.dispatch_emblem_triggers("turn_start", Some(pi), None, None, None, true);
         if self.terminated() {
             self.abort_last_words_deferral();
             return;
         }
         if self.state.pending_choice.is_some() {
-            self.suspend_start_turn(pi, "prepare_invocations", Some(board_records), Some(inv), None);
+            self.suspend_start_countdowns(pi, "field_countdown", amulets);
             return;
         }
+        self.tick_countdowns(pi, amulets);
+    }
+
+    fn continue_start_turn_after_countdowns(&mut self, pi: i64) {
+        // Keep the board and Invocation scan after field removal and before deferred Last Words.
+        let board_records = self.collect_turn_start_records(pi);
+        let inv: Vec<i64> = self
+            .turn_start_invocation_candidates(pi)
+            .into_iter()
+            .filter(|&c| self.invocation_conditions_met(pi, c))
+            .collect();
         self.continue_turn_start_invocations(pi, inv, board_records, vec![]);
     }
 
@@ -550,14 +617,25 @@ impl Engine {
     pub fn resume_start_turn(&mut self, st: Dict) {
         self.suspended_action = None;
         self.suspended_action_state = None;
+        if self.terminated() {
+            self.abort_last_words_deferral();
+            return;
+        }
         let pi = st.int("player_index").unwrap();
         let phase = st.get("phase").and_then(|v| v.as_str()).unwrap().to_string();
+        if matches!(phase.as_str(), "owner_start_crests" | "field_countdown") {
+            let ids: Vec<i64> = list_of(&st, "remaining_amulet_ids").iter().map(|v| v.as_int().unwrap()).collect();
+            if phase == "owner_start_crests" {
+                self.continue_start_turn_crests(pi, &ids);
+            } else {
+                self.tick_countdowns(pi, &ids);
+            }
+            return;
+        }
         let board = list_of(&st, "board_records");
         let invoked = list_of(&st, "invoked_records");
         let ids: Vec<i64> = list_of(&st, "remaining_card_ids").iter().filter_map(|v| v.as_int()).collect();
         match phase.as_str() {
-            "collect_timing" => self.continue_start_turn_after_countdowns(pi),
-            "prepare_invocations" => self.continue_turn_start_invocations(pi, ids, board, vec![]),
             "invocation_scan" => self.continue_turn_start_invocations(pi, ids, board, invoked),
             "deferred_last_words" => self.finish_start_turn_timing(pi, board, invoked),
             "board" => self.continue_start_turn_board_records(pi, board, invoked),
@@ -568,30 +646,34 @@ impl Engine {
 
     // ------------------------------------------------------------ countdowns
 
-    fn tick_countdowns(&mut self, pi: i64) {
-        let ids: Vec<i64> = self
-            .p(pi)
-            .board
-            .iter()
-            .filter_map(|e| e.as_amulet())
-            .filter(|a| a.countdown.is_some())
-            .map(|a| a.entity_id)
-            .collect();
-        for id in ids {
-            // The amulet object is captured before ticking; it may have left.
-            let still = self.p(pi).board.iter().position(|e| e.entity_id() == id);
-            let cd = match still {
-                Some(i) => {
-                    let a = self.pm(pi).board[i].as_amulet_mut().unwrap();
-                    *a.countdown.as_mut().unwrap() -= 1;
-                    a.countdown.unwrap()
-                }
-                None => continue,
+    fn suspend_start_countdowns(&mut self, pi: i64, phase: &'static str, ids: &[i64]) {
+        self.suspended_action = Some("turn_start");
+        self.suspended_action_state = Some(dict! {
+            "player_index" => pi, "phase" => phase, "remaining_amulet_ids" => Val::ints(ids),
+        });
+    }
+
+    fn tick_countdowns(&mut self, pi: i64, ids: &[i64]) {
+        for (index, &id) in ids.iter().enumerate() {
+            let Some(i) = self.board_index(pi, id) else { continue };
+            let Some(cd) = self.pm(pi).board[i].as_amulet_mut().and_then(|a| a.countdown.as_mut()) else {
+                continue;
             };
-            if cd <= 0 {
-                self.destroy_amulet(id, Some(pi));
+            *cd -= 1;
+            if *cd > 0 {
+                continue;
+            }
+            self.destroy_amulet(id, Some(pi));
+            if self.terminated() {
+                self.abort_last_words_deferral();
+                return;
+            }
+            if self.state.pending_choice.is_some() {
+                self.suspend_start_countdowns(pi, "field_countdown", &ids[index + 1..]);
+                return;
             }
         }
+        self.continue_start_turn_after_countdowns(pi);
     }
 
     pub fn destroy_amulet(&mut self, id: i64, pi: Option<i64>) {
@@ -785,8 +867,8 @@ impl Engine {
         u.recompute_max();
         u.health += u.max_health - prev_max;
         if u.attacks_remaining > 0 {
-            u.can_attack = true;
-            u.rush_only = !could;
+            u.set_attack_ready(true);
+            u.rush_only = u.can_attack && !could;
         }
         let p = self.pm(owner);
         p.followers_evolved_this_match += 1;

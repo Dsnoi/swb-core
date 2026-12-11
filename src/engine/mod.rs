@@ -69,6 +69,9 @@ macro_rules! internal {
 
 pub const MAX_RESOLUTION_STEPS: i64 = 20_000;
 pub const EARTH_SIGIL_TOKEN_CARD_ID: i64 = 90031210;
+const AFFIRMANT_CARD_ID: i64 = 10341110;
+const AJURA_CARD_ID: i64 = 10344110;
+const GALMIEUX_CARD_ID: i64 = 10344120;
 
 pub fn leader_target_id(player_index: i64) -> i64 {
     -1 - player_index

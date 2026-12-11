@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use crate::bundle::Card;
 use crate::env::Env;
+use crate::engine::Engine;
 use crate::state::*;
 
 use super::rng::Rng;
@@ -184,11 +185,16 @@ pub fn determinize(env: &Env, viewer: i64, belief: &Belief, rng: &mut Rng) -> En
     }
     {
         let p = w.core.pm(opp);
+        // A sampled hidden slot is not the original card. Keep the slot ID,
+        // but initialize only the sampled definition's intrinsic state.
         for (k, &i) in hidden.iter().enumerate() {
-            p.hand[i].definition = pool[k];
+            let hand = &mut p.hand[i];
+            let public_known = hand.public_known;
+            *hand = Engine::make_hand_card(pool[k], hand.entity_id, CardOrigin::Deck, None, &[]);
+            hand.public_known = public_known;
         }
-        for (j, d) in p.deck.iter_mut().enumerate() {
-            d.card = pool[n_hand + j];
+        for (entry, &card) in p.deck.iter_mut().zip(&pool[n_hand..]) {
+            *entry = DeckEntry::plain(card);
         }
     }
     rng.shuffle(&mut w.core.pm(viewer).deck);

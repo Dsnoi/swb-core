@@ -268,29 +268,28 @@ impl Engine {
     pub fn execute_redraw_hand(&mut self, fid: u64) {
         let controller = self.fr(fid).controller;
         self.ensure_entity_ids();
-        let cards: Vec<HandCard> = self.p(controller).hand.clone();
-        let ids: Vec<i64> = self.p(controller).hand_entity_ids.clone();
-        if cards.is_empty() {
+        let p = self.pm(controller);
+        let count = p.hand.len();
+        if count == 0 {
             return;
         }
-        let p = self.pm(controller);
-        p.hand.clear();
+        let cards = std::mem::take(&mut p.hand);
         p.hand_entity_ids.clear();
-        for (c, eid) in cards.iter().zip(ids.iter()) {
+        for c in cards {
             let n = self.p(controller).deck.len() as i64;
             let pos = self.rng.randint(0, n) as usize;
-            self.pm(controller).deck.insert(pos, DeckEntry::plain(c.definition));
             let mut ev = GameEvent::new(EventType::CardReturnedToDeck, controller);
-            ev.source_id = Some(*eid);
+            ev.source_id = Some(c.entity_id);
             ev.metadata = dict! {
                 "source" => Val::Hand(Box::new(c.clone())),
                 "definition" => Val::Card(c.definition),
                 "card_id" => c.card_id(),
                 "from_zone" => "hand",
             };
+            self.pm(controller).deck.insert(pos, DeckEntry::from_hand(c));
             self.emit(ev);
         }
-        for _ in 0..cards.len() {
+        for _ in 0..count {
             self.draw(controller);
             if self.terminated() {
                 break;

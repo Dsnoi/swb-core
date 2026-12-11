@@ -242,24 +242,26 @@ fn hand_filter_fp(f: Option<&HandFilter>) -> Value {
 }
 
 fn event_filter_fp(f: Option<&EventCardFilter>) -> Value {
-    match f {
-        None => Value::Null,
-        Some(f) => json!([
-            os(&f.card_type),
-            oi(f.class_id),
-            os(&f.class_name),
-            oi(f.tribe_id),
-            os(&f.tribe_name),
-            oi(f.cost_min),
-            oi(f.cost_max),
-            ints(&f.current_costs),
-            oi(f.card_id),
-            os(&f.card_name),
-            os(&f.keyword),
-            ob(f.enhanced),
-            ob(f.cost_changed)
-        ]),
+    let Some(f) = f else { return Value::Null };
+    let mut v = vec![
+        os(&f.card_type),
+        oi(f.class_id),
+        os(&f.class_name),
+        oi(f.tribe_id),
+        os(&f.tribe_name),
+        oi(f.cost_min),
+        oi(f.cost_max),
+        ints(&f.current_costs),
+        oi(f.card_id),
+        os(&f.card_name),
+        os(&f.keyword),
+        ob(f.enhanced),
+        ob(f.cost_changed),
+    ];
+    if let Some(name) = &f.exclude_tribe_name {
+        v.push(s(name));
     }
+    Value::Array(v)
 }
 
 fn cost_mod(m: &CostModifier) -> Value {
@@ -271,6 +273,9 @@ fn stat_mod(m: &StatModifier) -> Value {
 fn kw_mod(m: &KeywordModifier) -> Value {
     json!([s(m.keyword.as_str()), s(&m.duration), oi(m.expires_for_player)])
 }
+fn kw_removal(m: &KeywordRemovalModifier) -> Value {
+    json!([s(m.keyword.as_str()), s(&m.duration), m.expires_for_player])
+}
 fn rt_sorted(mask: crate::kw::RtMask) -> Value {
     strs(&crate::kw::rt_names_sorted(mask))
 }
@@ -281,15 +286,57 @@ fn ops_list(v: &[Ops]) -> Value {
 pub fn deck_entry_fp(e: &DeckEntry) -> Value {
     match &e.mods {
         None => card(e.card),
-        Some(m) => json!({
-            "zone_type": "DeckCard",
-            "definition": card(e.card),
-            "current_cost": e.cost(),
-            "attack": oi(e.attack()),
-            "life": oi(e.life()),
-            "cost_modifiers": Value::Array(m.cost_modifiers.iter().map(cost_mod).collect()),
-            "stat_modifiers": Value::Array(m.stat_modifiers.iter().map(stat_mod).collect()),
-        }),
+        Some(m) => {
+            let mut v = json!({
+                "zone_type": "DeckCard",
+                "definition": card(e.card),
+                "current_cost": e.cost(),
+                "attack": oi(e.attack()),
+                "life": oi(e.life()),
+                "cost_modifiers": Value::Array(m.cost_modifiers.iter().map(cost_mod).collect()),
+                "stat_modifiers": Value::Array(m.stat_modifiers.iter().map(stat_mod).collect()),
+            });
+            for (name, value) in [
+                ("spellboost_count", m.spellboost_count),
+                ("evolutions_while_in_hand", m.evolutions_while_in_hand),
+                ("union_burst_gauge_bonus", m.union_burst_gauge_bonus),
+            ] {
+                if value != 0 {
+                    v[name] = json!(value);
+                }
+            }
+            for (name, mask) in [
+                ("permanent_keywords", m.permanent_keywords),
+                ("removed_keywords", m.removed_keywords),
+                ("restore_removed_keywords", m.restore_removed_keywords),
+            ] {
+                if mask != 0 {
+                    v[name] = rt_sorted(mask);
+                }
+            }
+            if !m.temporary_keywords.is_empty() {
+                v["temporary_keywords"] = Value::Array(m.temporary_keywords.iter().map(kw_mod).collect());
+            }
+            if !m.temporary_keyword_removals.is_empty() {
+                v["temporary_keyword_removals"] = Value::Array(m.temporary_keyword_removals.iter().map(kw_removal).collect());
+            }
+            if !m.fused_material_ids.is_empty() {
+                v["fused_material_ids"] = ints(&m.fused_material_ids);
+            }
+            if let Some(turn) = m.fusion_used_turn {
+                v["fusion_used_turn"] = json!(turn);
+            }
+            if !m.granted_last_words.is_empty() {
+                v["granted_last_words"] = ops_list(&m.granted_last_words);
+            }
+            if m.effect_destroy_immunity {
+                v["effect_destroy_immunity"] = json!(true);
+            }
+            if m.last_words_removed {
+                v["last_words_removed"] = json!(true);
+            }
+            v
+        }
     }
 }
 
@@ -315,11 +362,14 @@ pub fn hand_fp(c: &HandCard) -> Value {
         "permanent_keywords": rt_sorted(c.permanent_keywords),
         "temporary_keywords": Value::Array(c.temporary_keywords.iter().map(kw_mod).collect()),
         "removed_keywords": rt_sorted(c.removed_keywords),
-        "temporary_keyword_removals": Value::Array(c.temporary_keyword_removals.iter().map(|m| json!([s(m.keyword.as_str()), s(&m.duration), m.expires_for_player])).collect()),
+        "temporary_keyword_removals": Value::Array(c.temporary_keyword_removals.iter().map(kw_removal).collect()),
         "granted_last_words": ops_list(&c.granted_last_words),
         "effect_destroy_immunity": c.effect_destroy_immunity,
     });
     // Pack 9/10 keys appear only when non-default (old fingerprints unchanged).
+    if c.restore_removed_keywords != 0 {
+        v["restore_removed_keywords"] = rt_sorted(c.restore_removed_keywords);
+    }
     if c.last_words_removed {
         v.as_object_mut().unwrap().insert("last_words_removed".into(), json!(true));
     }
@@ -367,6 +417,9 @@ pub fn board_fp(e: &BoardCard) -> Value {
             ins(&mut m, "base_attack", json!(u.base_attack));
             ins(&mut m, "base_health", json!(u.base_health));
             ins(&mut m, "can_attack", json!(u.can_attack));
+            if u.waiting_after_transform {
+                ins(&mut m, "waiting_after_transform", json!(true));
+            }
             ins(&mut m, "attacks_remaining", json!(u.attacks_remaining));
             ins(&mut m, "attacks_per_turn", json!(u.attacks_per_turn()));
             ins(
@@ -386,6 +439,9 @@ pub fn board_fp(e: &BoardCard) -> Value {
             ins(&mut m, "barrier_charges", json!(u.barrier_charges));
             ins(&mut m, "ambush_active", json!(u.ambush_active));
             ins(&mut m, "summoned_this_turn", json!(u.summoned_this_turn));
+            if u.departed_type_added {
+                ins(&mut m, "departed_type_added", json!(true));
+            }
             ins(&mut m, "permanent_keywords", rt_sorted(u.permanent_keywords));
             ins(&mut m, "temporary_keywords", Value::Array(u.temporary_keywords.iter().map(kw_mod).collect()));
             ins(&mut m, "removed_keywords", rt_sorted(u.removed_keywords));
@@ -497,7 +553,7 @@ pub fn death_record_fp(r: Option<&DeathRecord>) -> Value {
     };
     let mut kws: Vec<&str> = r.effective_keywords.iter().map(|k| &**k).collect();
     kws.sort();
-    json!([
+    let mut value = json!([
         r.owner,
         r.entity_id,
         r.card_id,
@@ -515,7 +571,11 @@ pub fn death_record_fp(r: Option<&DeathRecord>) -> Value {
         r.evolved,
         r.super_evolved,
         Value::Array(r.granted_last_words.iter().flat_map(|g| g.iter().map(|o| op_fp(o))).collect())
-    ])
+    ]);
+    if r.departed_type_added {
+        value.as_array_mut().unwrap().push(json!(true));
+    }
+    value
 }
 
 pub fn death_batch_fp(b: Option<&DeathBatch>) -> Value {
@@ -626,6 +686,9 @@ fn player_fp(e: &Engine, p: &PlayerState) -> Value {
     if !p.amulets_activated_this_turn.is_empty() {
         let ids: Vec<i64> = p.amulets_activated_this_turn.iter().map(|d| d.card_id).collect();
         m.as_object_mut().unwrap().insert("amulets_activated_this_turn".into(), ints(&ids));
+    }
+    if !p.played_original_costs.is_empty() {
+        m["played_original_costs"] = json!(p.played_original_costs.as_slice());
     }
     if p.follower_leader_attacks_this_turn != 0 || p.follower_leader_attacks_last_turn != 0 {
         m.as_object_mut().unwrap().insert(
@@ -755,7 +818,7 @@ impl<'a> Fp<'a> {
     }
 
     pub fn frame(&self, f: &EffectFrame) -> Value {
-        json!({
+        let mut value = json!({
             "controller": f.controller,
             "source_card_id": f.source_card_id,
             "source_name": s(&f.source_name),
@@ -801,7 +864,18 @@ impl<'a> Fp<'a> {
             "expiring_emblem_owner": oi(f.expiring_emblem_owner),
             "expiring_emblem_entity_id": oi(f.expiring_emblem_entity_id),
             "amulet_activation": f.amulet_activation,
-        })
+        });
+        if let Some(matched) = f.event_board_cost_match {
+            value["event_board_cost_match"] = json!(matched);
+        }
+        if f.event_source_object.as_ref()
+            .and_then(|o| self.e.resolve_object(o))
+            .and_then(BoardCard::as_unit)
+            .is_some_and(|u| u.departed_type_added)
+        {
+            value["event_source_departed_type_added"] = json!(true);
+        }
+        value
     }
 
     fn batches(&self, v: &[(i64, Dict)]) -> Value {

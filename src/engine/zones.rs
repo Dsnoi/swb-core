@@ -7,6 +7,8 @@ use crate::kw::Rt;
 use crate::val::Val;
 use crate::{illegal, internal};
 
+const WORLD_OF_GAMES_CARD_ID: i64 = 10503210;
+
 /// Bitset over entity ids (`seen: set[int]` in `_ensure_entity_ids`).
 struct SeenSet {
     bits: Vec<u64>,
@@ -315,8 +317,7 @@ impl Engine {
         let eid = self.state.allocate_entity_id();
         let mut c = Self::make_hand_card(entry.card, eid, origin, source_origin, fused);
         if let Some(m) = entry.mods {
-            c.cost_modifiers.extend(m.cost_modifiers);
-            c.stat_modifiers.extend(m.stat_modifiers);
+            m.restore_to_hand(&mut c);
         }
         let p = self.pm(pi);
         p.hand.push(c);
@@ -338,6 +339,7 @@ impl Engine {
         for m in &hc.temporary_keyword_removals {
             u.remove_keyword(m.keyword, &m.duration, Some(m.expires_for_player));
         }
+        u.restore_removed_keywords |= hc.restore_removed_keywords;
         u.granted_last_words = hc.granted_last_words.clone();
         u.effect_destroy_immunity = hc.effect_destroy_immunity;
         if hc.last_words_removed {
@@ -368,6 +370,9 @@ impl Engine {
                     c.expire_stat_modifiers(ds, pi);
                     c.expire_keywords(ds, pi);
                 }
+            }
+            for entry in &mut p.deck {
+                entry.expire_modifiers(durs, pi);
             }
         }
     }
@@ -631,6 +636,7 @@ impl Engine {
                 }
                 let mut r = rec("game_ended");
                 r.target_seat = md.get("winner").and_then(|v| v.as_int());
+                r.cause = md.get("cause").and_then(|v| v.as_str()).map(str::to_string);
                 r
             }
             _ => return,
@@ -638,8 +644,23 @@ impl Engine {
         self.recorded_events.push(out);
     }
 
-    pub fn emit(&mut self, mut ev: GameEvent) {
+    pub fn emit(&mut self, ev: GameEvent) {
+        self.emit_with_played_original_cost(ev, None);
+    }
+
+    pub(super) fn emit_with_played_original_cost(&mut self, mut ev: GameEvent, cost: Option<i64>) {
         if ev.etype == EventType::CardPlayed {
+            // Set 10005 FAQ: World counts a matching card even if the play removes it.
+            if self.p(ev.player_index).board.iter().any(|e| {
+                e.definition().card_id == WORLD_OF_GAMES_CARD_ID && Some(e.entity_id()) != ev.source_id
+            }) {
+                if let Some(base_cost) = ev.metadata.int("base_cost").filter(|c| *c >= 0) {
+                    let matched = self.state.players.iter().any(|p| {
+                        p.board.iter().any(|e| Some(e.entity_id()) != ev.source_id && e.definition().cost == base_cost)
+                    });
+                    ev.metadata.set("board_has_other_card_with_source_base_cost", matched);
+                }
+            }
             let played = match ev.metadata.get("card") {
                 Some(Val::Card(c)) => Some(*c),
                 _ => match ev.metadata.get("source") {
@@ -648,7 +669,11 @@ impl Engine {
                 },
             };
             if let Some(c) = played {
-                hist_mut(&mut self.pm(ev.player_index).played_cards).push(c);
+                let p = self.pm(ev.player_index);
+                if let Some(cost) = cost.filter(|&cost| cost != c.cost) {
+                    hist_mut(&mut p.played_original_costs).push((p.played_cards.len(), cost));
+                }
+                hist_mut(&mut p.played_cards).push(c);
             }
         }
         self.log_public(&ev);
@@ -687,6 +712,25 @@ impl Engine {
                 }
             }
             ev.emblem_sources = Some(es);
+        }
+        if ev.etype == EventType::FollowerDamagedSurvived {
+            // Ajura's own Fanfare reactions wait for Kururu's entry penalty in this FAQ.
+            if let Some(frame) = self.state.effect_stack.iter_mut().rev().find(|f| {
+                f.source_entity_id == ev.source_id && f.decision_meta.get("ajura_crest").is_some()
+            }) {
+                let mut deferred = ev.clone();
+                let is_ajura = |source: &(i64, Str, i64, i64)| {
+                    &*source.1 == "board" && Some(source.2) == ev.source_id
+                };
+                deferred.listener_sources.as_mut().unwrap().retain(is_ajura);
+                ev.listener_sources
+                    .as_mut()
+                    .unwrap()
+                    .retain(|s| !is_ajura(s));
+                if let Some(Val::List(pings)) = frame.decision_meta.get_mut("ajura_pings") {
+                    pings.push(Val::Event(Box::new(deferred)));
+                }
+            }
         }
         self.events_emitted += 1;
         self.state.event_queue.push_back(ev);

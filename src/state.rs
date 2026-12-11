@@ -141,6 +141,7 @@ pub struct DeathRecord {
     pub card_name: Str,
     pub card_type: Str,
     pub definition: Card,
+    pub departed_type_added: bool,
     pub cause: DeathCause,
     pub source_player: Option<i64>,
     pub source_entity_id: Option<i64>,
@@ -352,6 +353,49 @@ pub fn apply_cost_modifiers(base: i64, mods: &[CostModifier]) -> i64 {
 pub struct DeckMods {
     pub cost_modifiers: Vec<CostModifier>,
     pub stat_modifiers: Vec<StatModifier>,
+    pub spellboost_count: i64,
+    pub fused_material_ids: Vec<i64>,
+    pub fusion_used_turn: Option<i64>,
+    pub evolutions_while_in_hand: i64,
+    pub union_burst_gauge_bonus: i64,
+    pub permanent_keywords: RtMask,
+    pub temporary_keywords: Vec<KeywordModifier>,
+    pub removed_keywords: RtMask,
+    pub restore_removed_keywords: RtMask,
+    pub temporary_keyword_removals: Vec<KeywordRemovalModifier>,
+    pub granted_last_words: Vec<Ops>,
+    pub effect_destroy_immunity: bool,
+    pub last_words_removed: bool,
+}
+
+impl DeckMods {
+    pub(crate) fn restore_to_hand(self, card: &mut HandCard) {
+        card.cost_modifiers = self.cost_modifiers;
+        card.stat_modifiers = self.stat_modifiers;
+        card.spellboost_count = self.spellboost_count;
+        card.fused_material_ids.extend(self.fused_material_ids);
+        card.fusion_used_turn = self.fusion_used_turn;
+        card.evolutions_while_in_hand = self.evolutions_while_in_hand;
+        card.union_burst_gauge_bonus = self.union_burst_gauge_bonus;
+        card.permanent_keywords = self.permanent_keywords;
+        card.temporary_keywords = self.temporary_keywords;
+        card.removed_keywords = self.removed_keywords;
+        card.restore_removed_keywords = self.restore_removed_keywords;
+        card.temporary_keyword_removals = self.temporary_keyword_removals;
+        card.granted_last_words = self.granted_last_words;
+        card.effect_destroy_immunity = self.effect_destroy_immunity;
+        card.last_words_removed = self.last_words_removed;
+    }
+
+    fn expire(&mut self, duration: &'static str, pi: i64) {
+        self.cost_modifiers.retain(|m| !(m.duration == duration && m.expires_for_player == Some(pi)));
+        self.stat_modifiers.retain(|m| !(m.duration == duration && m.expires_for_player == Some(pi)));
+        expire_hand_keywords(
+            &mut self.temporary_keywords, &mut self.temporary_keyword_removals,
+            self.permanent_keywords, &mut self.removed_keywords, &mut self.restore_removed_keywords,
+            duration, pi,
+        );
+    }
 }
 
 /// A deck entry: a bare `CardDefinition` (`mods == None`) or a `DeckCard`.
@@ -365,6 +409,35 @@ impl DeckEntry {
     pub fn plain(card: Card) -> Self {
         DeckEntry { card, mods: None }
     }
+    pub(crate) fn from_hand(hand: HandCard) -> Self {
+        // Identity and visibility belong to the old zone; printed rules come from the definition.
+        let HandCard {
+            definition: card, entity_id: _, origin: _, source_origin: _, public_known: _,
+            spellboost_cost_reduction: _, cannot_be_played: _, printed_keyword_overrides: _,
+            cost_modifiers, stat_modifiers, spellboost_count, fused_material_ids, fusion_used_turn,
+            evolutions_while_in_hand, union_burst_gauge_bonus, permanent_keywords, temporary_keywords,
+            removed_keywords, restore_removed_keywords, temporary_keyword_removals, granted_last_words,
+            effect_destroy_immunity, last_words_removed,
+        } = hand;
+        let mods = DeckMods {
+            cost_modifiers, stat_modifiers, spellboost_count, fused_material_ids, fusion_used_turn,
+            evolutions_while_in_hand, union_burst_gauge_bonus, permanent_keywords, temporary_keywords,
+            removed_keywords, restore_removed_keywords, temporary_keyword_removals, granted_last_words,
+            effect_destroy_immunity, last_words_removed,
+        };
+        let mods = (mods != DeckMods::default()).then(|| Box::new(mods));
+        Self { card, mods }
+    }
+    pub(crate) fn expire_modifiers(&mut self, durations: &[&'static str], pi: i64) {
+        if let Some(mods) = &mut self.mods {
+            for &duration in durations {
+                mods.expire(duration, pi);
+            }
+            if **mods == DeckMods::default() {
+                self.mods = None;
+            }
+        }
+    }
     pub fn is_deck_card(&self) -> bool {
         self.mods.is_some()
     }
@@ -372,7 +445,8 @@ impl DeckEntry {
     pub fn cost(&self) -> i64 {
         match &self.mods {
             None => self.card.cost,
-            Some(m) => apply_cost_modifiers(self.card.cost, &m.cost_modifiers).max(0),
+            Some(m) => (apply_cost_modifiers(self.card.cost, &m.cost_modifiers)
+                - m.spellboost_count * self.card.sb_reduction).max(0),
         }
     }
     pub fn attack(&self) -> Option<i64> {
@@ -543,13 +617,11 @@ impl HandCard {
         }
     }
     pub fn expire_keywords(&mut self, duration: &'static str, player_index: i64) {
-        self.temporary_keywords
-            .retain(|m| !(&*m.duration == duration && m.expires_for_player == Some(player_index)));
-        self.temporary_keyword_removals
-            .retain(|m| !(&*m.duration == duration && m.expires_for_player == player_index));
-        let lapsed = self.restore_removed_keywords & !self.permanent_keywords & !self.temp_mask();
-        self.removed_keywords |= lapsed;
-        self.restore_removed_keywords &= !lapsed;
+        expire_hand_keywords(
+            &mut self.temporary_keywords, &mut self.temporary_keyword_removals,
+            self.permanent_keywords, &mut self.removed_keywords, &mut self.restore_removed_keywords,
+            duration, player_index,
+        );
     }
     pub fn expire_cost_modifiers(&mut self, duration: &'static str, player_index: i64) {
         self.cost_modifiers
@@ -565,12 +637,30 @@ impl HandCard {
     }
 }
 
+fn expire_hand_keywords(
+    grants: &mut Vec<KeywordModifier>,
+    removals: &mut Vec<KeywordRemovalModifier>,
+    permanent_keywords: RtMask,
+    removed_keywords: &mut RtMask,
+    restore_removed_keywords: &mut RtMask,
+    duration: &'static str,
+    pi: i64,
+) {
+    grants.retain(|m| !(m.duration == duration && m.expires_for_player == Some(pi)));
+    removals.retain(|m| !(m.duration == duration && m.expires_for_player == pi));
+    let active = grants.iter().fold(permanent_keywords, |mask, m| mask | m.keyword.bit());
+    let lapsed = *restore_removed_keywords & !active;
+    *removed_keywords |= lapsed;
+    *restore_removed_keywords &= !lapsed;
+}
+
 pub const TIMING_OWNER: u8 = 1;
 pub const TIMING_OPPONENT: u8 = 2;
 pub fn timing_bit(t: TurnEndDestroyTiming) -> u8 {
     match t {
         TurnEndDestroyTiming::OwnerTurn => TIMING_OWNER,
         TurnEndDestroyTiming::OpponentTurn => TIMING_OPPONENT,
+        TurnEndDestroyTiming::AnyTurn => TIMING_OWNER | TIMING_OPPONENT,
     }
 }
 
@@ -579,6 +669,8 @@ pub struct Unit {
     /// Python object identity (not part of the fingerprint).
     pub oid: u64,
     pub definition: Card,
+    /// Reanimate grants Departed on the field independently of card origin.
+    pub departed_type_added: bool,
     pub entity_id: i64,
     pub origin: CardOrigin,
     pub source_origin: Option<CardOrigin>,
@@ -590,6 +682,8 @@ pub struct Unit {
     pub base_health: i64,
     pub can_attack: bool,
     pub attacks_remaining: i64,
+    /// A board transformation is not entry; only the owner's turn start lifts this wait.
+    pub waiting_after_transform: bool,
     pub evolved: bool,
     pub super_evolved: bool,
     pub super_evolved_turn: Option<i64>,
@@ -631,6 +725,7 @@ impl Unit {
         Unit {
             oid: 0,
             definition: card,
+            departed_type_added: false,
             entity_id,
             origin,
             source_origin,
@@ -642,6 +737,7 @@ impl Unit {
             base_health: l,
             can_attack: has(Rt::Storm) || has(Rt::Rush),
             attacks_remaining: 1,
+            waiting_after_transform: false,
             evolved: false,
             super_evolved: false,
             super_evolved_turn: None,
@@ -675,9 +771,13 @@ impl Unit {
     fn temp_removed_mask(&self) -> RtMask {
         self.temporary_keyword_removals.iter().fold(0, |m, k| m | k.keyword.bit())
     }
-    pub fn effective_rt(&self) -> RtMask {
+    pub(crate) fn unmasked_by_barrier_charges_rt(&self) -> RtMask {
         let orig = if self.printed_abilities_removed { 0 } else { self.definition.orig_rt };
         (orig | self.permanent_keywords | self.temp_mask()) & !self.removed_keywords & !self.temp_removed_mask()
+    }
+    pub fn effective_rt(&self) -> RtMask {
+        let keywords = self.unmasked_by_barrier_charges_rt();
+        if self.barrier_charges > 0 { keywords } else { keywords & !Rt::Barrier.bit() }
     }
     #[inline]
     pub fn has_rt(&self, k: Rt) -> bool {
@@ -752,10 +852,21 @@ impl Unit {
         self.adjust_attack_capacity(old);
     }
 
+    pub(crate) fn set_attack_ready(&mut self, ready: bool) {
+        self.can_attack = ready && !self.waiting_after_transform;
+    }
+
+    pub(crate) fn wait_after_board_transform(&mut self) {
+        self.waiting_after_transform = true;
+        self.summoned_this_turn = false;
+        self.rush_only = false;
+        self.set_attack_ready(false);
+    }
+
     pub fn consume_attack(&mut self) {
         assert!(self.attacks_remaining > 0, "cannot consume attack with no attacks remaining");
         self.attacks_remaining -= 1;
-        self.can_attack = self.attacks_remaining > 0;
+        self.set_attack_ready(self.attacks_remaining > 0);
     }
 
     pub fn adjust_attack_capacity(&mut self, old_capacity: i64) {
@@ -763,11 +874,11 @@ impl Unit {
         let was_exhausted = self.attacks_remaining == 0;
         self.attacks_remaining = (self.attacks_per_turn() - used).max(0);
         if self.attacks_remaining == 0 {
-            self.can_attack = false;
+            self.set_attack_ready(false);
         } else if was_exhausted
             && (!self.summoned_this_turn || self.evolved || self.has_rt(Rt::Storm) || self.has_rt(Rt::Rush))
         {
-            self.can_attack = true;
+            self.set_attack_ready(true);
         }
     }
 
@@ -788,12 +899,12 @@ impl Unit {
             Rt::Barrier => self.barrier_charges += 1,
             Rt::Ambush => self.ambush_active = true,
             Rt::Storm if self.attacks_remaining > 0 => {
-                self.can_attack = true;
+                self.set_attack_ready(true);
                 self.rush_only = false;
             }
             Rt::Rush if self.attacks_remaining > 0 => {
-                self.can_attack = true;
-                self.rush_only = !self.has_rt(Rt::Storm);
+                self.set_attack_ready(true);
+                self.rush_only = self.can_attack && !self.has_rt(Rt::Storm);
             }
             _ => {}
         }
@@ -834,7 +945,9 @@ impl Unit {
         self.removed_keywords |= lapsed;
         self.restore_removed_keywords &= !lapsed;
         self.synchronize_keyword_state();
-        if self.has_rt(Rt::Barrier) && expired.iter().any(|m| m.restore_barrier_charge) {
+        if self.unmasked_by_barrier_charges_rt() & Rt::Barrier.bit() != 0
+            && expired.iter().any(|m| m.restore_barrier_charge)
+        {
             self.barrier_charges += 1;
         }
         if self.has_rt(Rt::Ambush) && expired.iter().any(|m| m.restore_ambush) {
@@ -851,13 +964,13 @@ impl Unit {
         }
         if self.summoned_this_turn {
             if self.has_rt(Rt::Storm) {
-                self.can_attack = self.attacks_remaining > 0;
+                self.set_attack_ready(self.attacks_remaining > 0);
                 self.rush_only = false;
-            } else if self.has_rt(Rt::Rush) {
-                self.can_attack = self.attacks_remaining > 0;
-                self.rush_only = true;
+            } else if self.has_rt(Rt::Rush) || self.evolved || self.super_evolved {
+                self.set_attack_ready(self.attacks_remaining > 0);
+                self.rush_only = !self.waiting_after_transform;
             } else {
-                self.can_attack = false;
+                self.set_attack_ready(false);
                 self.rush_only = false;
             }
         }
@@ -1271,6 +1384,8 @@ pub struct PlayerState {
     pub follower_leader_attacks_last_turn: i64,
     /// Cards played this match (not fingerprinted upstream).
     pub played_cards: Hist<Card>,
+    /// Ascending (play index, original cost) overrides for Accelerate plays.
+    pub played_original_costs: Hist<(usize, i64)>,
     pub cooperation: i64,
     pub shadows: i64,
     pub leader_barrier_charges: i64,
@@ -1325,6 +1440,7 @@ impl PlayerState {
             follower_leader_attacks_this_turn: 0,
             follower_leader_attacks_last_turn: 0,
             played_cards: Default::default(),
+            played_original_costs: Default::default(),
             cooperation: 0,
             shadows: 0,
             leader_barrier_charges: 0,
@@ -1475,6 +1591,8 @@ impl PartialEq for crate::bundle::CardDef {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceStateSnapshot {
+    /// Original board object for damage attribution in frozen follower turn-end records.
+    pub turn_end_follower_oid: Option<u64>,
     pub entity_id: i64,
     pub controller: i64,
     pub card_id: i64,
@@ -1531,6 +1649,7 @@ pub struct EffectFrame {
     pub listener_activation_count: i64,
     pub event_source_entity_id: Option<i64>,
     pub event_source_base_cost: Option<i64>,
+    pub event_board_cost_match: Option<bool>,
     pub attack_target_entity_id: Option<i64>,
     /// `event_source_object`: the listener event's `source` object (live or
     /// departed board object), set on listener frames only.
@@ -1585,6 +1704,7 @@ impl EffectFrame {
             listener_activation_count: 0,
             event_source_entity_id: None,
             event_source_base_cost: None,
+            event_board_cost_match: None,
             attack_target_entity_id: None,
             event_source_object: None,
             emblem_expiration_batch_id: None,
@@ -1610,6 +1730,7 @@ pub struct GameState {
     pub turn: i64,
     pub phase: Phase,
     pub winner: Option<i64>,
+    pub end_reason: Option<&'static str>,
     pub event_queue: VecDeque<GameEvent>,
     pub pending_choice: Option<ChoiceRequest>,
     pub effect_stack: Vec<EffectFrame>,
@@ -1636,6 +1757,7 @@ impl GameState {
             turn: 1,
             phase: Phase::Main,
             winner: None,
+            end_reason: None,
             event_queue: VecDeque::new(),
             pending_choice: None,
             effect_stack: vec![],

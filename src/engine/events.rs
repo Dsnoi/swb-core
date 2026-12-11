@@ -6,8 +6,80 @@ use crate::dict;
 use crate::val::{Dict, Val};
 
 impl Engine {
+    pub(super) fn defer_ajura_entry_crest(&mut self, owner: i64) -> Option<Box<GameEvent>> {
+        let crest_ids: Vec<_> = self
+            .p(owner)
+            .emblems
+            .iter()
+            .filter(|e| &*e.emblem_id == "krulle_heir_to_unkilling")
+            .map(|e| (owner, e.entity_id))
+            .collect();
+        if crest_ids.is_empty() {
+            return None;
+        }
+        let event = self.state.event_queue.back_mut().unwrap();
+        debug_assert_eq!(event.etype, EventType::FollowerSummoned);
+        let mut deferred = event.clone();
+        event
+            .emblem_sources
+            .as_mut()
+            .unwrap()
+            .retain(|e| !crest_ids.contains(e));
+        deferred.emblem_sources = Some(crest_ids);
+        Some(Box::new(deferred))
+    }
+
+    pub(super) fn finish_ajura_entry_crest(&mut self, frame: &mut EffectFrame) {
+        let Some(Val::Event(entry)) = frame.decision_meta.remove("ajura_crest") else {
+            return;
+        };
+        self.dispatch_emblem_triggers(
+            "follower_summoned",
+            Some(entry.player_index),
+            entry.source_id,
+            Some(&entry.metadata),
+            entry.emblem_sources.as_deref(),
+            false,
+        );
+        self.stabilize();
+        if let Some(Val::List(pings)) = frame.decision_meta.remove("ajura_pings") {
+            for ping in pings {
+                if let Val::Event(event) = ping {
+                    self.state.event_queue.push_back(*event);
+                }
+            }
+            self.resolve_event_queue();
+        }
+    }
+
+    pub(super) fn defer_opposing_board_entry_listeners(&mut self) -> Option<Box<GameEvent>> {
+        let event = self.state.event_queue.back_mut().unwrap();
+        debug_assert_eq!(event.etype, EventType::FollowerSummoned);
+        let player = event.player_index;
+        let mut deferred_sources = Vec::new();
+        // The Fanfare can remove these opposing sources before they get to react.
+        event.listener_sources.as_mut().unwrap().retain(|source| {
+            let (owner, zone, _, card_id) = source;
+            if *owner != player && &**zone == "board" && rb().listeners_for(*card_id).iter().any(|d| {
+                d.event == EventType::FollowerSummoned && d.zone == ListenerZone::Board && d.event_scope != EventScope::OwnerEvent
+            }) {
+                deferred_sources.push(source.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if deferred_sources.is_empty() {
+            return None;
+        }
+        let mut deferred = event.clone();
+        deferred.listener_sources = Some(deferred_sources);
+        Some(Box::new(deferred))
+    }
+
     pub fn resolve_event_queue(&mut self) {
-        if self.card_listener_batch_active() {
+        // Finish all crests for this entry before dispatching another event.
+        if self.card_listener_batch_active() || self.follower_entry_emblem_batch_active() {
             return;
         }
         if self.suspended_event_state.is_some() && self.state.pending_choice.is_none() {

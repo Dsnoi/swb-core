@@ -21,6 +21,7 @@ pub fn produces_output_binding(op: &Op) -> bool {
             | SummonDestroyedAmulets
             | Draw
             | DrawFiltered
+            | DrawFilteredAll
             | Reanimate
             | AddCard
             | CopyRandomEnemyDeckToHand
@@ -115,6 +116,7 @@ impl Engine {
         c.listener_activation_count = f.listener_activation_count;
         c.event_source_entity_id = f.event_source_entity_id;
         c.event_source_base_cost = f.event_source_base_cost;
+        c.event_board_cost_match = f.event_board_cost_match;
         c.source_snapshot = f.source_snapshot.as_ref();
         c.attack_target_entity_id = f.attack_target_entity_id;
         c.bound_target_snapshots = Some(&f.target_binding_snapshots);
@@ -145,7 +147,8 @@ impl Engine {
             }
             let fid = top.fid;
             if top.next_index as usize >= top.operations.len() {
-                let frame = self.pop_frame();
+                let mut frame = self.pop_frame();
+                self.finish_ajura_entry_crest(&mut frame);
                 if frame.move_source_to_graveyard {
                     self.send_to_graveyard(
                         frame.controller,
@@ -172,6 +175,12 @@ impl Engine {
                 continue;
             }
             let op: OpRef = top.operations[top.next_index as usize].clone();
+            if op.kind == EffectKind::DestroyThenHealOwnLeader
+                && (!top.move_source_to_graveyard || top.operations.len() != 1 || op.target != TargetKind::EnemyUnit
+                    || !op.requires_target || op.target_count != 1 || op.target_count_expr.is_some())
+            {
+                internal!("DestroyThenHealOwnLeader requires a standalone targeted spell");
+            }
             if let Some(tk) = &op.target_key {
                 if op.target != TargetKind::PreviousTarget
                     && produces_output_binding(&op)
@@ -500,6 +509,12 @@ impl Engine {
                     continue;
                 }
                 let mut cands = target_candidates(&op, controller, &self.state.players, sid);
+                if self.fr(fid).listener_activation_card_id == Some(GALMIEUX_CARD_ID)
+                    && op.target == TargetKind::RandomEnemyUnit
+                {
+                    // Combat can have a defeated unit awaiting removal from the board.
+                    cands.retain(|&id| self.find_unit(id).health > 0);
+                }
                 if condition_state == Partial::DependsOnTarget {
                     let fc = self.fr(fid).fusion_materials.len() as i64;
                     cands.retain(|&e| self.target_conditions_met(&op.conditions, e, controller, sid, fc));
@@ -583,8 +598,14 @@ impl Engine {
                     self.bind_targets(fid, tk, &[tid], &op, pending_snaps);
                 }
             }
-            self.checked_execute(&op, fid, target_id);
-            self.frm(fid).next_index += 1;
+            if op.kind == EffectKind::DestroyThenHealOwnLeader {
+                // Dispatch after the heal can reenter this frame.
+                self.frm(fid).next_index += 1;
+                self.checked_execute(&op, fid, target_id);
+            } else {
+                self.checked_execute(&op, fid, target_id);
+                self.frm(fid).next_index += 1;
+            }
             self.stabilize();
             self.resolve_event_queue();
             self.stabilize();
@@ -658,8 +679,11 @@ impl Engine {
         if ops.iter().any(|op| op.requires_target && !self.has_candidates(op, sid)) {
             return false;
         }
-        let all_req = ops.iter().all(|op| Self::operation_consumes_target(op));
-        if all_req && ops.iter().all(|op| !self.has_candidates(op, sid)) {
+        // Amulet Fanfares can resolve with no selectable targets; spells cannot.
+        if def.is_spell
+            && ops.iter().all(|op| Self::operation_consumes_target(op))
+            && ops.iter().all(|op| !self.has_candidates(op, sid))
+        {
             return false;
         }
         true
@@ -951,7 +975,14 @@ impl Engine {
         let bop = f.target_binding_operations.iter().find(|(k, _)| &**k == key).map(|(_, o)| o.clone());
         let snap = f.binding_snapshots(key).and_then(|v| v.iter().find(|s| s.entity_id == tid)).cloned();
         if let Some(b) = &bop {
-            if matches!(b.kind, EffectKind::Draw | EffectKind::DrawFiltered | EffectKind::AddCard | EffectKind::CopyRandomEnemyDeckToHand) {
+            if matches!(
+                b.kind,
+                EffectKind::Draw
+                    | EffectKind::DrawFiltered
+                    | EffectKind::DrawFilteredAll
+                    | EffectKind::AddCard
+                    | EffectKind::CopyRandomEnemyDeckToHand
+            ) {
                 return match &snap {
                     Some(s) if &*s.zone == "hand" => self.p(s.controller).hand.iter().any(|c| c.entity_id == tid),
                     _ => false,
@@ -1201,7 +1232,9 @@ impl Engine {
                 d.cost_max = Some(rc);
                 df = Some(d);
             }
-            if matches!(op.kind, EffectKind::HealLeader | EffectKind::HealUnit | EffectKind::HealUnitAndLeader) {
+            if matches!(op.kind,
+                EffectKind::HealLeader | EffectKind::HealUnit | EffectKind::HealUnitAndLeader | EffectKind::DestroyThenHealOwnLeader
+            ) {
                 amount = amount.max(0);
             }
             (amount, secondary, df)

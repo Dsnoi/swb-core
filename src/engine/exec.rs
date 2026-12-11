@@ -7,6 +7,9 @@ use crate::dict;
 use crate::val::Val;
 use crate::{illegal, unsupported};
 
+const OVER_DIMENSION: i64 = 10134310;
+const BURNED_KNIGHT_CREST: &str = "bandnight_anathema_of_flame";
+
 pub fn expires_for_player(d: ModifierDuration, controller: i64, active_player: Option<i64>) -> Option<i64> {
     use ModifierDuration::*;
     match d {
@@ -33,6 +36,33 @@ pub fn expire_duration_values(d: ModifierDuration) -> &'static [&'static str] {
 }
 
 impl Engine {
+    fn heal_leader(&mut self, owner: i64, source_id: Option<i64>, card_id: i64, amount: i64) {
+        let player = self.pm(owner);
+        let before = player.health;
+        player.health = player.max_health.min(before + amount);
+        let actual = player.health - before;
+        self.emit_leader_heal(owner, source_id, card_id, actual);
+    }
+
+    fn emit_leader_heal(&mut self, owner: i64, source_id: Option<i64>, card_id: i64, amount: i64) {
+        // The set 10001 ruling covers Burned Knight's crest, not other zero-heal listeners.
+        let mut ev = GameEvent::new(EventType::LeaderHealed, owner);
+        if amount <= 0 {
+            if amount < 0 || self.state.active_player != owner {
+                return;
+            }
+            let Some(crest) = self.p(owner).emblems.iter().find(|e| &*e.emblem_id == BURNED_KNIGHT_CREST) else {
+                return;
+            };
+            ev.emblem_sources = Some(vec![(owner, crest.entity_id)]);
+            ev.listener_sources = Some(vec![]);
+        }
+        ev.source_id = source_id;
+        ev.amount = amount;
+        ev.metadata = dict! {"card_id" => card_id};
+        self.emit(ev);
+    }
+
     pub fn execute_effect(&mut self, effect: &OpRef, fid: u64, target_id: Option<i64>) {
         use EffectKind as K;
         let f = self.fr(fid);
@@ -57,17 +87,23 @@ impl Engine {
                     self.bind_targets(fid, tk, &ids, effect, Some(snaps));
                 }
             }
-            K::DrawFiltered => {
+            K::DrawFiltered | K::DrawFilteredAll => {
                 let dp = if effect.target == TargetKind::EnemyLeader { 1 - controller } else { controller };
                 let mut snaps: Vec<BoundTargetSnapshot> = vec![];
                 let mut names: Vec<Str> = vec![];
-                for _ in 0..effect.amount.max(0) {
+                let draw_all = effect.kind == K::DrawFilteredAll;
+                let mut remaining = effect.amount;
+                while draw_all || remaining > 0 {
                     let excluded: Vec<Str> = if effect.distinct_card_names { names.clone() } else { vec![] };
-                    if let Some(s) = self.draw_filtered(dp, effect.deck_filter.as_ref(), &excluded) {
-                        if !names.contains(&s.card_name) {
-                            names.push(s.card_name.clone());
-                        }
-                        snaps.push(s);
+                    let Some(s) = self.draw_filtered(dp, effect.deck_filter.as_ref(), &excluded) else {
+                        break;
+                    };
+                    if !names.contains(&s.card_name) {
+                        names.push(s.card_name.clone());
+                    }
+                    snaps.push(s);
+                    if !draw_all {
+                        remaining -= 1;
                     }
                 }
                 if let Some(tk) = &effect.target_key {
@@ -77,17 +113,7 @@ impl Engine {
             }
             K::HealLeader => {
                 let ti = if is_leader_target_id(target_id) { leader_index_from_target_id(target_id.unwrap()) } else { controller };
-                let tp = self.pm(ti);
-                let before = tp.health;
-                tp.health = tp.max_health.min(tp.health + effect.amount);
-                let actual = tp.health - before;
-                if actual > 0 {
-                    let mut ev = GameEvent::new(EventType::LeaderHealed, ti);
-                    ev.source_id = source_entity_id;
-                    ev.amount = actual;
-                    ev.metadata = dict! {"card_id" => source_card_id};
-                    self.emit(ev);
-                }
+                self.heal_leader(ti, source_entity_id, source_card_id, effect.amount);
             }
             K::HealUnit | K::HealUnitAndLeader => {
                 let tid = target_id.unwrap_or_else(|| illegal!("Heal target must be a follower"));
@@ -132,23 +158,30 @@ impl Engine {
                 };
                 let is_enemy = ti != controller;
                 let dt = if is_enemy { DamageType::Effect } else { DamageType::Ability };
-                self.apply_damage(None, None, effect.amount, dt, controller, Some(ti));
+                self.execute_effect_damage(fid, None, effect.amount, dt, Some(ti));
             }
             K::DamageUnit => {
                 if is_leader_target_id(target_id) {
                     let ti = leader_index_from_target_id(target_id.unwrap());
-                    self.apply_damage(None, None, effect.amount, DamageType::Effect, controller, Some(ti));
+                    self.execute_effect_damage(fid, None, effect.amount, DamageType::Effect, Some(ti));
                     return;
                 }
                 let tid = target_id.unwrap_or_else(|| illegal!("Damage target must be a follower"));
                 if !self.find_board_entity(Some(tid)).is_unit() {
                     illegal!("Damage target must be a follower");
                 }
-                self.apply_damage(None, Some(tid), effect.amount, DamageType::Effect, controller, None);
+                self.execute_effect_damage(fid, Some(tid), effect.amount, DamageType::Effect, None);
             }
             K::DistributeDamage => self.execute_distribute_damage(effect, fid),
             K::RestoreMana => {
-                let cap = self.effective_mana_cap(controller);
+                let p = self.p(controller);
+                let spent_extra_pp = p.extra_pp_active_turn == Some(self.turn()) && !p.extra_pp_pending;
+                // Over Dimension does not restore the spent extra point.
+                let cap = if source_card_id == OVER_DIMENSION && spent_extra_pp {
+                    p.max_mana
+                } else {
+                    self.effective_mana_cap(controller)
+                };
                 let p = self.pm(controller);
                 let restored = effect.amount.min(cap - p.mana);
                 p.mana += restored;
@@ -343,6 +376,13 @@ impl Engine {
                 };
                 self.emit(ev);
             }
+            K::DestroyThenHealOwnLeader => {
+                let tid = target_id.unwrap_or_else(|| illegal!("Destroy target must be an enemy follower"));
+                self.attempt_effect_destroy_unit(tid, controller, source_entity_id, Some(source_card_id));
+                self.stabilize_with_death_followup(|game| {
+                    game.heal_leader(controller, source_entity_id, source_card_id, effect.amount);
+                });
+            }
             K::Destroy => {
                 let tid = match target_id {
                     Some(t) if self.try_find_board_entity(t).is_some() => t,
@@ -383,7 +423,16 @@ impl Engine {
             K::SummonFromHand => self.execute_summon_from_hand(effect, fid, target_id),
             K::SummonFromDeck => self.execute_summon_from_deck(effect, fid),
             K::SummonDestroyedAmulets => self.execute_summon_destroyed_amulets(effect, fid),
-            K::Banish => self.execute_banish(target_id, fid),
+            K::Banish => {
+                if source_card_id == 10652310 && effect.target == TargetKind::EnemyUnit
+                    && effect.target_key.as_deref() == Some("banished_follower")
+                {
+                    // Keep this exact board object reachable if a banish trigger suspends the spell.
+                    let source = ObjRef::of(self.find_board_entity(target_id));
+                    self.frm(fid).decision_meta.set("banished_copy_source", Val::Board(source));
+                }
+                self.execute_banish(target_id, fid);
+            }
             K::BanishSameName => self.execute_banish_same_name(effect, fid, target_id),
             K::DestroySameName => self.execute_destroy_same_name(effect, fid, target_id),
             K::BanishHand => self.execute_banish_hand(fid, target_id),

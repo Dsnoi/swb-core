@@ -68,6 +68,7 @@ str_enum!(ConditionType {
     ControllerEnteredFollowerCountAtLeast = "controller_entered_follower_count_at_least",
     BoardHasOtherCardWithEventSourceBaseCost = "board_has_other_card_with_event_source_base_cost",
     ListenerActivationCountEquals = "listener_activation_count_equals",
+    ListenerThreeStepPhaseEquals = "listener_three_step_phase_equals",
     Compare = "compare",
     TargetHasLastWords = "target_has_last_words",
 });
@@ -150,6 +151,7 @@ str_enum!(EffectKind {
     SummonFromDeck = "summon_from_deck",
     SummonDestroyedAmulets = "summon_destroyed_amulets",
     Destroy = "destroy",
+    DestroyThenHealOwnLeader = "destroy_then_heal_own_leader",
     Banish = "banish",
     BanishSameName = "banish_same_name",
     DestroySameName = "destroy_same_name",
@@ -225,6 +227,7 @@ str_enum!(EffectKind {
     RandomChoice = "random_choice",
     RandomDistribute = "random_distribute",
     ReplaySourceFanfare = "replay_source_fanfare",
+    DrawFilteredAll = "draw_filtered_all",
 });
 
 str_enum!(CandidateExtreme {
@@ -298,7 +301,7 @@ str_enum!(ModifierDuration {
 
 str_enum!(LeaderDamageMode { Additive = "additive", SetZeroIfPositive = "set_zero_if_positive" });
 
-str_enum!(TurnEndDestroyTiming { OwnerTurn = "owner_turn", OpponentTurn = "opponent_turn" });
+str_enum!(TurnEndDestroyTiming { OwnerTurn = "owner_turn", OpponentTurn = "opponent_turn", AnyTurn = "any_turn" });
 
 str_enum!(CostChangeMode { Set = "set", Add = "add", Subtract = "subtract", HalveRoundUp = "halve_round_up" });
 
@@ -513,6 +516,7 @@ pub struct EventCardFilter {
     pub class_name: Option<Str>,
     pub tribe_id: Option<i64>,
     pub tribe_name: Option<Str>,
+    pub exclude_tribe_name: Option<Str>,
     pub cost_min: Option<i64>,
     pub cost_max: Option<i64>,
     pub current_costs: Vec<i64>,

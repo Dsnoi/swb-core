@@ -34,6 +34,7 @@ impl Engine {
             c.listener_activation_count = f.listener_activation_count;
             c.event_source_entity_id = f.event_source_entity_id;
             c.event_source_base_cost = f.event_source_base_cost;
+            c.event_board_cost_match = f.event_board_cost_match;
             c.source_snapshot = f.source_snapshot.as_ref();
             c.attack_target_entity_id = f.attack_target_entity_id;
             c.target_snapshot = target_snapshot.as_ref();
@@ -302,15 +303,10 @@ impl Engine {
             illegal!("REMOVE_ALL_EMBLEMS requires a leader target");
         }
         let pi = leader_index_from_target_id(target_id.unwrap());
-        let targets: Vec<EmblemInstance> = self.p(pi).emblems.clone();
-        for t in &targets {
-            self.remove_emblem_instance(pi, t.entity_id, "effect");
-        }
-        for t in targets.iter().rev() {
-            if !t.definition.last_words.is_empty() {
-                let sc = self.emblem_effect_source_card(&t.definition);
-                self.queue_effects(sc, None, t.definition.last_words.clone(), pi, "纹章 谢幕曲", StartOpts::default());
-            }
+        // Albion's mode banishes crests; it does not trigger their Last Words.
+        let targets: Vec<i64> = self.p(pi).emblems.iter().map(|e| e.entity_id).collect();
+        for eid in targets {
+            self.remove_emblem_instance(pi, eid, "banish");
         }
     }
 

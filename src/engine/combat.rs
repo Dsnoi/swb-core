@@ -53,6 +53,39 @@ pub fn death_cause_get(v: &[(i64, DeathCause)], id: i64) -> Option<DeathCause> {
 }
 
 impl Engine {
+    pub(super) fn execute_effect_damage(
+        &mut self,
+        fid: u64,
+        target: Option<i64>,
+        amount: i64,
+        dt: DamageType,
+        target_player_index: Option<i64>,
+    ) {
+        let frame = self.fr(fid);
+        let controller = frame.controller;
+        // The source slot alone can name a crest's event publisher instead of its ability holder.
+        let source = frame.source_entity_id.filter(|&id| {
+            let board_listener = frame.listener_activation_zone.as_deref() == Some("board")
+                && frame.listener_activation_entity_id == Some(id);
+            let turn_end_oid = frame.source_snapshot.as_ref()
+                .filter(|s| s.entity_id == id && s.controller == controller && s.card_id == frame.source_card_id)
+                .and_then(|s| s.turn_end_follower_oid);
+            (board_listener || turn_end_oid.is_some()) && self.p(controller).board.iter().any(|entry| {
+                entry.as_unit().is_some_and(|u| {
+                    u.entity_id == id && u.definition.card_id == frame.source_card_id && u.health > 0
+                        && (board_listener || turn_end_oid == Some(u.oid))
+                })
+            })
+        });
+        let result = self.apply_damage(source, target, amount, dt, controller, target_player_index);
+        if let Some(id) = source.filter(|&id| result.actual_amount > 0 && self.find_unit(id).ambush_active) {
+            self.find_unit_mut(id).remove_keyword(Rt::Ambush, "permanent", None);
+            let mut ev = GameEvent::new(EventType::AmbushLost, controller);
+            ev.source_id = Some(id);
+            self.emit(ev);
+        }
+    }
+
     /// `apply_damage(source, target, amount, type, controller, attacker=, target_player_index=)`.
     /// `source` is a unit entity id (damage sources in this engine are units or None).
     pub fn apply_damage(
@@ -163,7 +196,8 @@ impl Engine {
         let tcard = t.definition;
         let mut prevented = 0;
         let mut barrier_consumed = false;
-        if amount > 0 && self.super_evolution_protection_active(t) {
+        let sep_prevented = amount > 0 && self.super_evolution_protection_active(t);
+        if sep_prevented {
             prevented += amount;
             let mut ev = GameEvent::new(EventType::DamagePrevented, controller);
             ev.source_id = source_unit;
@@ -251,7 +285,8 @@ impl Engine {
                 }
             }
         }
-        if actual > 0 {
+        // Both combat legs have a damage source, but only one initiated the attack.
+        if actual > 0 && dt == DamageType::Combat && controller == self.current_player() {
             if let Some(a) = attacker {
                 if self.find_unit(a).has_rt(Rt::Drain) {
                     let owner = self.entity_owner(a);
@@ -276,9 +311,21 @@ impl Engine {
                 }
             }
         }
-        if actual > 0 && self.find_unit(tid).health > 0 {
+        let retaliation_without_damage = dt == DamageType::Combat
+            && attacker.is_some()
+            && controller == 1 - self.current_player()
+            && !barrier_consumed
+            && matches!(
+                tcard.card_id,
+                AFFIRMANT_CARD_ID | AJURA_CARD_ID | GALMIEUX_CARD_ID
+            )
+            && actual == 0
+            && (requested == 0 || sep_prevented);
+        if (actual > 0 || retaliation_without_damage) && self.find_unit(tid).health > 0 {
             let owner = self.entity_owner(tid);
-            let src_card = source_unit.and_then(|s| self.try_find_board_entity(s)).map(|e| e.definition().card_id);
+            let src_card = source_unit
+                .and_then(|s| self.try_find_board_entity(s))
+                .map(|e| e.definition().card_id);
             let snap = Val::Board(ObjRef::of(self.find_board_entity(Some(tid))));
             let hnow = self.find_unit(tid).health;
             let mut ev = GameEvent::new(EventType::FollowerDamagedSurvived, owner);
@@ -293,6 +340,10 @@ impl Engine {
                 "health_before" => health_before,
                 "health_after" => hnow,
             };
+            if retaliation_without_damage {
+                // These FAQ contacts do not count as positive damage.
+                ev.metadata.set("faq_retaliation_without_damage", true);
+            }
             self.emit(ev);
         }
         DamageResult {
@@ -380,7 +431,7 @@ impl Engine {
             "barrier_consumed" => barrier_consumed,
         };
         self.emit(ev);
-        if let Some(s) = source_unit {
+        if let Some(s) = source_unit.filter(|_| dt == DamageType::Combat) {
             let has_drain = self.try_find_board_entity(s).and_then(|e| e.as_unit()).map_or(false, |u| u.has_rt(Rt::Drain));
             if has_drain {
                 let owner = self.entity_owner(s);

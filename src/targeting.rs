@@ -50,7 +50,7 @@ fn effect_unit_only(kind: EffectKind) -> bool {
     use EffectKind::*;
     matches!(
         kind,
-        DamageUnit | SummonCopy | SummonFromHand | GrantTurnEndDestroy | BuffUnit | AddKeyword | AddRandomKeywords
+        DamageUnit | DestroyThenHealOwnLeader | SummonCopy | SummonFromHand | GrantTurnEndDestroy | BuffUnit | AddKeyword | AddRandomKeywords
             | GrantLastWords | GrantEffectDestroyImmunity | RemoveKeyword | SetStats | TransformBoardFromRandomOwnDeck
             | EvolveUnit | SuperEvolveUnit | AddAttackRestriction | RemoveAttackRestriction | AddTargetingRestriction
             | RemoveTargetingRestriction
@@ -129,9 +129,11 @@ fn is_unselectable_by_enemy_effects(e: &BoardCard, controller: i64, players: &[P
     let protected = match e {
         BoardCard::Unit(u) => u.cannot_be_enemy_targeted(),
         BoardCard::Amulet(a) => {
+            // Crusader's crystal (10663112) shares its follower definition, but not its Aura.
+            let crusader_crystal = a.definition.card_id == 10663110 && a.play_mode_id.as_deref() == Some("crystallize_1");
             a.definition.has_ability(AbilityKeyword::EarthSigil)
                 || a.definition.has_ability(AbilityKeyword::Clue)
-                || a.definition.has_ability(AbilityKeyword::Aura)
+                || (a.definition.has_ability(AbilityKeyword::Aura) && !crusader_crystal)
         }
     };
     if !protected {
@@ -197,7 +199,7 @@ pub fn target_candidates(op: &Op, controller: i64, players: &[PlayerState], sour
     if is_manual_target(op.target) {
         cands.retain(|e| !is_unselectable_by_enemy_effects(e, controller, players));
         if can_select_enemy_followers(op.target) && enemy_has_forced_ability_target(controller, players) {
-            cands = enemy
+            let forced: Vec<_> = enemy
                 .iter()
                 .filter(|e| {
                     e.as_unit().map_or(false, |u| u.forces_enemy_ability_target())
@@ -207,6 +209,12 @@ pub fn target_candidates(op: &Op, controller: i64, players: &[PlayerState], sour
                         && !is_unselectable_by_enemy_effects(e, controller, players)
                 })
                 .collect();
+            // Pulverizing Cleric can ignore a Lloyd outside its SEP-only pool.
+            let sep_only = op.target == EnemyUnit && op.kind == EffectKind::Destroy
+                && op.board_filter.as_ref().and_then(|f| f.super_evolved) == Some(true);
+            if !forced.is_empty() || !sep_only {
+                cands = forced;
+            }
         }
     }
     let cands = apply_candidate_extreme(cands, op.candidate_extreme, op.target_count);

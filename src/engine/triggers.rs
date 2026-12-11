@@ -7,6 +7,9 @@ use crate::kw::AbilityKeyword;
 use crate::targeting::*;
 use crate::val::{Dict, Val};
 
+const SCREAM_AND_HATRED_CARD_ID: i64 = 10353310;
+const SHAQUAMA_CARD_ID: i64 = 10354110;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AbilityEvent {
     CardPlayed,
@@ -240,6 +243,21 @@ impl Engine {
                     1 => ListenerZone::Hand,
                     _ => ListenerZone::LeaderArea,
                 };
+                if ev.etype == EventType::FollowerDamagedSurvived
+                    && ev.metadata.get("faq_retaliation_without_damage") == Some(&Val::Bool(true))
+                {
+                    let eligible = match zone {
+                        ListenerZone::Board => ev.source_id == Some(eid),
+                        ListenerZone::LeaderArea => {
+                            card.card_id == GALMIEUX_CARD_ID
+                                && ev.metadata.int("card_id") == Some(GALMIEUX_CARD_ID)
+                        }
+                        _ => false,
+                    };
+                    if !eligible {
+                        continue;
+                    }
+                }
                 if let Some(ls) = &ev.listener_sources {
                     if !ls.iter().any(|(o, z, e, c)| *o == owner && **z == *zone.as_str() && *e == eid && *c == card.card_id) {
                         continue;
@@ -252,10 +270,8 @@ impl Engine {
                     if !Self::listener_scope_matches(owner, d, ev, active, eid) {
                         continue;
                     }
-                    if let Some(f) = &d.event_filter {
-                        if !self.event_card_filter_matches(Some(f), ev.etype.as_str(), Some(&ev.metadata)) {
-                            continue;
-                        }
+                    if !self.event_card_filter_matches(d.event_filter.as_ref(), ev.etype.as_str(), Some(&ev.metadata)) {
+                        continue;
                     }
                     if !self.listener_can_activate(eid, card.card_id, di as i64, d) {
                         continue;
@@ -294,8 +310,10 @@ impl Engine {
             "event_metadata" => Val::Dict(ev.metadata.clone()),
         };
         self.listener_batches.push((bid, batch));
+        // Do not resume the summoning effect before this entry's crest phase.
+        let depth = (ev.etype == EventType::FollowerSummoned).then_some(self.state.effect_stack.len());
         self.queue_next_card_listener(bid);
-        self.continue_effects();
+        self.continue_effects_depth(depth);
     }
 
     pub fn queue_next_card_listener(&mut self, bid: i64) {
@@ -372,9 +390,9 @@ impl Engine {
             let b = Self::dict_get(&self.listener_batches, bid).unwrap();
             let etype = b.get("event_type").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let esid = b.int("event_source_id");
-            let base_cost = match b.get("event_metadata") {
-                Some(Val::Dict(m)) => m.int("base_cost"),
-                _ => None,
+            let (base_cost, board_cost_match) = match b.get("event_metadata") {
+                Some(Val::Dict(m)) => (m.int("base_cost"), m.get("board_has_other_card_with_source_base_cost").and_then(Val::as_bool)),
+                _ => (None, None),
             };
             let source_object = match b.get("event_metadata") {
                 Some(Val::Dict(m)) => match m.get("source") {
@@ -402,6 +420,7 @@ impl Engine {
             f.event_source_entity_id = esid;
             f.event_source_object = source_object;
             f.event_source_base_cost = base_cost.filter(|c| *c >= 0);
+            f.event_board_cost_match = board_cost_match;
             return;
         }
         Self::dict_pop(&mut self.listener_batches, bid);
@@ -432,7 +451,7 @@ impl Engine {
                     Val::Card(c) => event_filter_matches(
                         f,
                         Some(c),
-                        &EventSourceView { current_cost: None, has_keyword: None },
+                        &EventSourceView::default(),
                         None,
                         false,
                         false,
@@ -460,11 +479,12 @@ impl Engine {
             _ => None,
         };
         let cost_changed = md.get("cost_changed").map_or(false, |v| v.truthy());
+        let departed_type_added = md.get("departed_type_added") == Some(&Val::Bool(true));
         match source {
             Val::Card(c) => event_filter_matches(
                 f,
                 Some(c),
-                &EventSourceView { current_cost: None, has_keyword: None },
+                &EventSourceView { departed_type_added, ..Default::default() },
                 kws.as_deref(),
                 enhanced,
                 cost_changed,
@@ -477,7 +497,11 @@ impl Engine {
                         event_filter_matches(
                             f,
                             Some(u.definition),
-                            &EventSourceView { current_cost: None, has_keyword: Some(&hk) },
+                            &EventSourceView {
+                                has_keyword: Some(&hk),
+                                departed_type_added: u.departed_type_added,
+                                ..Default::default()
+                            },
                             kws.as_deref(),
                             enhanced,
                             cost_changed,
@@ -486,7 +510,7 @@ impl Engine {
                     BoardCard::Amulet(a) => event_filter_matches(
                         f,
                         Some(a.definition),
-                        &EventSourceView { current_cost: None, has_keyword: None },
+                        &EventSourceView::default(),
                         kws.as_deref(),
                         enhanced,
                         cost_changed,
@@ -498,7 +522,7 @@ impl Engine {
                 event_filter_matches(
                     f,
                     Some(h.definition),
-                    &EventSourceView { current_cost: Some(h.current_cost()), has_keyword: Some(&hk) },
+                    &EventSourceView { current_cost: Some(h.current_cost()), has_keyword: Some(&hk), ..Default::default() },
                     kws.as_deref(),
                     enhanced,
                     cost_changed,
@@ -507,7 +531,7 @@ impl Engine {
             other => event_filter_matches(
                 f,
                 other.card_definition(),
-                &EventSourceView { current_cost: None, has_keyword: None },
+                &EventSourceView::default(),
                 kws.as_deref(),
                 enhanced,
                 cost_changed,
@@ -616,8 +640,9 @@ impl Engine {
         let at = if event_type == "attack_declared" { event_target.entity_id() } else { None };
         let bid = self.next_emblem_batch_id;
         self.next_emblem_batch_id += 1;
+        let depth = (event_type == "follower_summoned").then_some(self.state.effect_stack.len());
         let g = |k: &str| md.map(|m| m.getv(k).clone()).unwrap_or(Val::None);
-        let batch = dict! {
+        let mut batch = dict! {
             "records" => Val::List(records.into_iter().map(|(a, b, c, d, e)| Val::List(vec![a.into(), b.into(), c.into(), Val::Str(d), e.into()])).collect()),
             "source_id" => source_id,
             "attack_target_entity_id" => at,
@@ -626,9 +651,18 @@ impl Engine {
             "trigger_batch_order_index" => g("batch_order_index"),
             "trigger_batch_record_count" => g("batch_record_count"),
         };
+        if depth.is_some() {
+            batch.set("follower_entry", true);
+        }
         self.emblem_batches.push((bid, batch));
         self.queue_next_emblem_trigger(bid);
-        self.continue_effects();
+        self.continue_effects_depth(depth);
+    }
+
+    pub(super) fn follower_entry_emblem_batch_active(&self) -> bool {
+        self.state.effect_stack.iter().filter_map(|f| f.emblem_batch_id).any(|id| {
+            Self::dict_get(&self.emblem_batches, id).is_some_and(|b| b.get("follower_entry").is_some())
+        })
     }
 
     fn emblem_order_key(&self, pi: i64, eid: i64, ti: i64) -> (i64, i64, i64) {
@@ -837,7 +871,17 @@ impl Engine {
                 if !self.event_card_filter_matches(rule.event_filter.as_ref(), ev.etype.as_str(), Some(&ev.metadata)) {
                     continue;
                 }
-                let delta = rule.amount * if trigger == FaithTrigger::ModeSelected { ev.amount } else { 1 };
+                // Set 10003 FAQ: Shaquama counts this spell's two picks as one.
+                let named_two_pick_faq = ev.amount == 2
+                    && self.p(pi).faiths[i].source_card_id() == SHAQUAMA_CARD_ID
+                    && ev.metadata.getv("source_card_id").as_int()
+                        == Some(SCREAM_AND_HATRED_CARD_ID);
+                let multiplier = if trigger == FaithTrigger::ModeSelected && !named_two_pick_faq {
+                    ev.amount
+                } else {
+                    1
+                };
+                let delta = rule.amount * multiplier;
                 let inst = &mut self.pm(pi).faiths[i];
                 let before = inst.value;
                 inst.value += delta;

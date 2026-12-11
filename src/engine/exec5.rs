@@ -6,6 +6,7 @@ use super::exec::expires_for_player;
 use super::*;
 use crate::val::ObjRef;
 use crate::dict;
+use crate::eval::DEPARTED_TYPE_ID;
 use crate::val::Val;
 use crate::illegal;
 
@@ -88,6 +89,7 @@ impl Engine {
         if let BoardCard::Amulet(a) = &target {
             let prev = a.source_origin.unwrap_or(a.origin);
             let mut fresh = Unit::summon(replacement, tid, CardOrigin::Transformed, Some(prev)).with_oid(self.new_oid());
+            fresh.wait_after_board_transform();
             fresh.fused_material_ids = a.fused_material_ids.clone();
             Self::apply_initial_keyword_overrides(&mut fresh);
             Self::apply_initial_passives(&mut fresh);
@@ -105,12 +107,10 @@ impl Engine {
             BoardCard::Unit(u) => u,
             _ => unreachable!(),
         };
-        let can_attack = t.can_attack;
-        let used = (t.attacks_per_turn() - t.attacks_remaining).max(0);
-        let summoned = t.summoned_this_turn;
         let prev = t.source_origin.unwrap_or(t.origin);
         let fresh = Unit::summon(replacement, tid, CardOrigin::Transformed, Some(prev)); // fields only; the target object keeps its identity
         t.definition = fresh.definition;
+        t.departed_type_added = fresh.departed_type_added;
         t.base_attack = fresh.base_attack;
         t.base_health = fresh.base_health;
         t.attack = fresh.attack;
@@ -118,15 +118,13 @@ impl Engine {
         t.max_health = fresh.max_health;
         t.origin = fresh.origin;
         t.source_origin = fresh.source_origin;
-        t.attacks_remaining = (1 - used).max(0);
-        t.can_attack = can_attack && t.attacks_remaining > 0;
+        t.attacks_remaining = fresh.attacks_remaining;
+        t.wait_after_board_transform();
         t.evolved = false;
         t.super_evolved = false;
         t.super_evolved_turn = None;
-        t.rush_only = false;
         t.barrier_charges = fresh.barrier_charges;
         t.ambush_active = fresh.ambush_active;
-        t.summoned_this_turn = summoned;
         t.permanent_keywords = 0;
         t.temporary_keywords.clear();
         t.removed_keywords = 0;
@@ -214,6 +212,7 @@ impl Engine {
             }
             Some(u) => u,
         };
+        self.find_unit_mut(uid).departed_type_added = chosen.definition.tribe_id != DEPARTED_TYPE_ID;
         if let Some(tk) = &effect.target_key {
             self.bind_targets(fid, tk, &[uid], effect, None);
         }
@@ -240,6 +239,7 @@ impl Engine {
             "source" => snap,
             "card_id" => d.card_id,
             "via" => "reanimate",
+            "summoning_card_id" => scid,
             "origin" => o.as_str(),
             "derived" => o.is_derived(),
             "token" => d.is_token() || o == CardOrigin::Token,
@@ -317,7 +317,9 @@ impl Engine {
         }
         let f = self.fr(fid).clone();
         let inst = self.p(f.controller).faiths.iter().find(|x| *x.faith_id() == faith_id).map(|x| (x.entity_id, x.value));
-        let total = inst.map_or(0, |x| x.1);
+        let total = f.decision_meta
+            .int(super::play::RUNE_ABYSS_PLAY_FAITH)
+            .unwrap_or_else(|| inst.map_or(0, |x| x.1));
         if !(0..=MAX_RANDOM_DISTRIBUTION_TOTAL).contains(&total) {
             illegal!("random_distribute total out of range: {total}");
         }

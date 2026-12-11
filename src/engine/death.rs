@@ -60,7 +60,19 @@ impl Engine {
                 return;
             }
         }
-        self.do_stabilize();
+        self.do_stabilize(None::<fn(&mut Self)>);
+        self.stabilizing = false;
+    }
+
+    pub(super) fn stabilize_with_death_followup(&mut self, followup: impl FnOnce(&mut Self)) {
+        if self.stabilizing || self.state.pending_choice.is_some() || self.event_trigger_batch_active()
+            || self.suspended_batch.is_some()
+            || self.suspended_record.is_some() || self.defer_last_words || !self.deferred_death_batches.is_empty()
+        {
+            internal!("Standalone destruction follow-up cannot start during suspended resolution");
+        }
+        self.stabilizing = true;
+        self.do_stabilize(Some(followup));
         self.stabilizing = false;
     }
 
@@ -104,12 +116,16 @@ impl Engine {
         self.suspended_batch = None;
     }
 
-    fn do_stabilize(&mut self) {
+    fn do_stabilize(&mut self, mut followup: Option<impl FnOnce(&mut Self)>) {
         loop {
             self.step();
             let (batch, banish_replacements) = self.collect_death_batch();
             if batch.records.is_empty() {
-                if banish_replacements > 0 {
+                let has_followup = followup.is_some();
+                if let Some(followup) = followup.take() {
+                    followup(self);
+                }
+                if banish_replacements > 0 || has_followup {
                     self.resolve_event_queue();
                     if self.state.pending_choice.is_some() {
                         return;
@@ -118,30 +134,10 @@ impl Engine {
                 }
                 break;
             }
-            hist_mut(&mut self.state.death_queue).push(batch.clone());
-            let mut ev = GameEvent::new(EventType::DeathBatchStart, self.current_player());
-            ev.metadata = self.death_batch_event_metadata(&batch);
-            self.emit(ev);
-            let ordered = self.death_batch_ordered_records(&batch);
-            for r in &ordered {
-                let mut md = self.death_event_metadata(&batch, r);
-                md.set("definition", Val::Card(r.definition));
-                if &*r.card_type == "护符" {
-                    let mut ev = GameEvent::new(EventType::AmuletDestroyed, r.owner);
-                    ev.source_id = Some(r.entity_id);
-                    ev.metadata = md.clone();
-                    self.emit(ev);
-                } else {
-                    self.pm(r.owner).followers_destroyed_this_turn += 1;
-                    let mut ev = GameEvent::new(EventType::FollowerDestroyed, r.owner);
-                    ev.source_id = Some(r.entity_id);
-                    ev.metadata = md.clone();
-                    self.emit(ev);
-                }
-                let mut ev = GameEvent::new(EventType::EntityLeftPlay, r.owner);
-                ev.source_id = Some(r.entity_id);
-                ev.metadata = md;
-                self.emit(ev);
+            let ordered = self.record_death_batch(&batch);
+            // The board and destruction snapshots are current; new abilities have not run yet.
+            if let Some(followup) = followup.take() {
+                followup(self);
             }
             let lw: Vec<DeathRecord> = ordered.into_iter().filter(|r| r.allows_last_words).collect();
             self.resolve_event_queue();
@@ -169,6 +165,33 @@ impl Engine {
             }
         }
         self.check_game_over();
+    }
+
+    fn record_death_batch(&mut self, batch: &DeathBatch) -> Vec<DeathRecord> {
+        hist_mut(&mut self.state.death_queue).push(batch.clone());
+        let mut ev = GameEvent::new(EventType::DeathBatchStart, self.current_player());
+        ev.metadata = self.death_batch_event_metadata(batch);
+        self.emit(ev);
+        let ordered = self.death_batch_ordered_records(batch);
+        for r in &ordered {
+            let mut md = self.death_event_metadata(batch, r);
+            md.set("definition", Val::Card(r.definition));
+            let destroyed = if &*r.card_type == "护符" {
+                EventType::AmuletDestroyed
+            } else {
+                self.pm(r.owner).followers_destroyed_this_turn += 1;
+                EventType::FollowerDestroyed
+            };
+            let mut ev = GameEvent::new(destroyed, r.owner);
+            ev.source_id = Some(r.entity_id);
+            ev.metadata = md.clone();
+            self.emit(ev);
+            let mut ev = GameEvent::new(EventType::EntityLeftPlay, r.owner);
+            ev.source_id = Some(r.entity_id);
+            ev.metadata = md;
+            self.emit(ev);
+        }
+        ordered
     }
 
     fn collect_death_batch(&mut self) -> (DeathBatch, i64) {
@@ -199,6 +222,7 @@ impl Engine {
                             card_name: u.definition.name.clone(),
                             card_type: "随从".into(),
                             definition: u.definition,
+                            departed_type_added: u.departed_type_added,
                             cause,
                             source_player: None,
                             source_entity_id: None,
@@ -240,6 +264,7 @@ impl Engine {
                             card_name: a.definition.name.clone(),
                             card_type: "护符".into(),
                             definition: a.definition,
+                            departed_type_added: false,
                             cause,
                             source_player: None,
                             source_entity_id: None,
@@ -337,7 +362,7 @@ impl Engine {
     pub fn death_event_metadata(&self, b: &DeathBatch, r: &DeathRecord) -> Dict {
         let (tf, ta, oc) = Self::death_batch_composition(b);
         let ordered = self.death_batch_ordered_records(b);
-        dict! {
+        let mut md = dict! {
             "card_id" => r.card_id,
             "cause" => r.cause.as_str(),
             "batch_id" => b.batch_id,
@@ -355,11 +380,16 @@ impl Engine {
             "health" => r.health,
             "evolved" => r.evolved,
             "super_evolved" => r.super_evolved,
+        };
+        if r.departed_type_added {
+            md.set("departed_type_added", true);
         }
+        md
     }
 
     pub fn source_snapshot_from_death_record(r: &DeathRecord) -> SourceStateSnapshot {
         SourceStateSnapshot {
+            turn_end_follower_oid: None,
             entity_id: r.entity_id,
             controller: r.owner,
             card_id: r.card_id,
@@ -398,6 +428,10 @@ impl Engine {
     }
 
     pub fn check_game_over(&mut self) {
+        // The turn-limit transition already emitted its result; keep legacy re-emission otherwise.
+        if self.state.end_reason == Some("turn_limit") {
+            return;
+        }
         let dead: Vec<i64> = (0..2).filter(|&i| self.p(i).health <= 0).collect();
         if !dead.is_empty() {
             self.state.winner = if dead.len() == 2 { None } else { Some(1 - dead[0]) };

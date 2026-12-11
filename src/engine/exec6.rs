@@ -141,6 +141,14 @@ impl Engine {
             BoardCard::Unit(u) if Some(u.entity_id) == f.source_entity_id => {}
             _ => return,
         }
+        // Set 10006 FAQ: Omega's root Super-Evolve runs the same abilities;
+        // option (4)'s nested invocation is the actual Fanfare.
+        if f.source_card_id == 10604110
+            && &*f.label != Trigger::SuperEvolve.as_str()
+            && self.player_has_emblem_passive(f.controller, EmblemPassive::SuppressFollowerFanfare)
+        {
+            return;
+        }
         let ops = rb().operations_for(e.definition().card_id, Trigger::Fanfare).clone();
         if ops.is_empty() {
             return;

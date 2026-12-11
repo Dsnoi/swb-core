@@ -6,7 +6,6 @@ use super::*;
 use crate::val::ObjRef;
 use crate::dict;
 use crate::eval::deck_filter_matches_entry;
-use crate::kw::Rt;
 use crate::val::Val;
 use crate::illegal;
 
@@ -25,6 +24,19 @@ impl Engine {
     pub fn execute_summon_copy(&mut self, effect: &OpRef, fid: u64, target_id: Option<i64>) {
         let target_def = target_id.and_then(|t| self.try_find_board_entity(t)).map(|e| e.definition());
         let snap = self.bound_snapshot_for_effect(effect, fid, target_id);
+        let f = self.fr(fid);
+        let (controller, scid) = (f.controller, f.source_card_id);
+        // Akim's frozen FAQ confirms the evolved face survives its banish.
+        // The bundle uses a definition-only copy; keep its other copy behavior.
+        let face = if scid == 10272120 && effect.target == TargetKind::PreviousTarget {
+            snap.as_ref()
+                .and_then(|s| self.departed.iter().rev().find(|e| e.entity_id() == s.entity_id))
+                .and_then(BoardCard::as_unit)
+                .filter(|u| u.evolved || u.super_evolved)
+                .map(|u| (u.super_evolved, u.super_evolved_turn))
+        } else {
+            None
+        };
         let def = match (target_def, snap) {
             (Some(d), _) => d,
             (None, Some(s)) => s.definition,
@@ -33,16 +45,39 @@ impl Engine {
         if !def.is_follower {
             illegal!("SUMMON_COPY requires a follower definition");
         }
-        let f = self.fr(fid);
-        let (controller, scid) = (f.controller, f.source_card_id);
         if self.p(controller).board.len() >= self.cfg.max_board {
             return;
         }
+        let departed_copy = if scid == 10652310 && effect.target == TargetKind::PreviousTarget
+            && effect.target_key.as_deref() == Some("banished_follower")
+        {
+            let Some(Val::Board(source)) = f.decision_meta.get("banished_copy_source") else { return };
+            if Some(source.eid) != target_id { return; }
+            let Some(unit) = self.departed.iter().rev().find(|e| e.oid() == source.oid).and_then(BoardCard::as_unit) else { return };
+            Some(unit.clone())
+        } else {
+            None
+        };
         let origin = origin_for_summoned_card(def);
         let uid = match self.summon_follower_to_board(controller, def, "copy_summon", None, origin, None, &[]) {
             None => return,
             Some(u) => u,
         };
+        if let Some(src) = departed_copy {
+            self.copy_follower_state(uid, &src);
+        } else if let Some((super_evolved, super_evolved_turn)) = face {
+            let u = self.find_unit_mut(uid);
+            let bonus = if super_evolved { 3 } else { 2 };
+            u.evolved = true;
+            u.super_evolved = super_evolved;
+            u.super_evolved_turn = super_evolved_turn;
+            u.base_attack += bonus;
+            u.base_health += bonus;
+            u.attack += bonus;
+            u.health += bonus;
+            u.max_health += bonus;
+            u.synchronize_keyword_state();
+        }
         let o = self.find_unit(uid).origin;
         let md = dict! {
             "source" => self.snap(uid),
@@ -89,48 +124,7 @@ impl Engine {
             None => return,
             Some(u) => u,
         };
-        let new_mods: Vec<StatModifier> = src
-            .stat_modifiers
-            .iter()
-            .map(|m| {
-                let mut m = m.clone();
-                m.modifier_id = self.allocate_modifier_id();
-                m
-            })
-            .collect();
-        let u = self.find_unit_mut(uid);
-        u.base_attack = src.base_attack;
-        u.base_health = src.base_health;
-        u.attack = src.attack;
-        u.health = src.health;
-        u.max_health = src.max_health;
-        u.evolved = src.evolved;
-        u.super_evolved = src.super_evolved;
-        u.super_evolved_turn = src.super_evolved_turn;
-        u.permanent_keywords = src.permanent_keywords;
-        u.temporary_keywords = src.temporary_keywords.clone();
-        u.removed_keywords = src.removed_keywords;
-        u.restore_removed_keywords = src.restore_removed_keywords;
-        u.temporary_keyword_removals = src.temporary_keyword_removals.clone();
-        u.stat_modifiers = new_mods;
-        u.attack_capacity_modifiers = src.attack_capacity_modifiers.clone();
-        u.attack_restrictions = src.attack_restrictions.clone();
-        u.targeting_restrictions = src.targeting_restrictions.clone();
-        u.printed_abilities_removed = src.printed_abilities_removed;
-        u.last_words_removed = src.last_words_removed;
-        u.turn_end_destroy_timings = src.turn_end_destroy_timings;
-        u.turn_end_banish_timings = src.turn_end_banish_timings;
-        u.granted_turn_end_abilities = src.granted_turn_end_abilities.clone();
-        u.granted_last_words = src.granted_last_words.clone();
-        u.random_choice_history = src.random_choice_history.clone();
-        u.effect_destroy_immunity = src.effect_destroy_immunity;
-        u.barrier_charges = src.barrier_charges;
-        u.ambush_active = src.ambush_active;
-        u.attacks_remaining = u.attacks_per_turn();
-        u.summoned_this_turn = true;
-        u.synchronize_keyword_state();
-        u.can_attack = u.attacks_remaining > 0 && (u.has_rt(Rt::Storm) || u.has_rt(Rt::Rush));
-        u.rush_only = u.can_attack && u.has_rt(Rt::Rush) && !u.has_rt(Rt::Storm);
+        self.copy_follower_state(uid, &src);
         if effect.amount != 0 || effect.secondary_amount != 0 {
             let mid = self.allocate_modifier_id();
             let m = StatModifier {
@@ -162,6 +156,50 @@ impl Engine {
             "source_card_id" => scid,
         };
         self.summoned_event(controller, uid, md);
+    }
+
+    fn copy_follower_state(&mut self, uid: i64, src: &Unit) {
+        let new_mods: Vec<StatModifier> = src
+            .stat_modifiers
+            .iter()
+            .map(|m| {
+                let mut m = m.clone();
+                m.modifier_id = self.allocate_modifier_id();
+                m
+            })
+            .collect();
+        let u = self.find_unit_mut(uid);
+        u.departed_type_added = src.departed_type_added;
+        u.base_attack = src.base_attack;
+        u.base_health = src.base_health;
+        u.attack = src.attack;
+        u.health = src.health;
+        u.max_health = src.max_health;
+        u.evolved = src.evolved;
+        u.super_evolved = src.super_evolved;
+        u.super_evolved_turn = src.super_evolved_turn;
+        u.permanent_keywords = src.permanent_keywords;
+        u.temporary_keywords = src.temporary_keywords.clone();
+        u.removed_keywords = src.removed_keywords;
+        u.restore_removed_keywords = src.restore_removed_keywords;
+        u.temporary_keyword_removals = src.temporary_keyword_removals.clone();
+        u.stat_modifiers = new_mods;
+        u.attack_capacity_modifiers = src.attack_capacity_modifiers.clone();
+        u.attack_restrictions = src.attack_restrictions.clone();
+        u.targeting_restrictions = src.targeting_restrictions.clone();
+        u.printed_abilities_removed = src.printed_abilities_removed;
+        u.last_words_removed = src.last_words_removed;
+        u.turn_end_destroy_timings = src.turn_end_destroy_timings;
+        u.turn_end_banish_timings = src.turn_end_banish_timings;
+        u.granted_turn_end_abilities = src.granted_turn_end_abilities.clone();
+        u.granted_last_words = src.granted_last_words.clone();
+        u.random_choice_history = src.random_choice_history.clone();
+        u.effect_destroy_immunity = src.effect_destroy_immunity;
+        u.barrier_charges = src.barrier_charges;
+        u.ambush_active = src.ambush_active;
+        u.attacks_remaining = u.attacks_per_turn();
+        u.summoned_this_turn = true;
+        u.synchronize_keyword_state();
     }
 
     pub fn execute_summon_hand_copy(&mut self, effect: &OpRef, fid: u64, target_id: Option<i64>) {

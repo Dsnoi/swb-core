@@ -153,6 +153,7 @@ impl Engine {
             })
             .collect();
         p.hand_entity_ids = p.hand.iter().map(|c| c.entity_id).collect();
+        // Opening hands are drawn from plain definitions before any effects resolve.
         p.deck.extend(returned.into_iter().map(DeckEntry::plain));
         let mut deck = std::mem::take(&mut self.pm(player_index).deck);
         self.rng.shuffle(&mut deck);
@@ -284,6 +285,15 @@ impl Engine {
                     self.suspended_action = None;
                     self.suspended_action_state = None;
                     self.finish_follower_play_from_state(st.unwrap());
+                }
+                "play_follower_entry_listeners" => {
+                    self.suspended_action = None;
+                    self.suspended_action_state = None;
+                    if let Some(Val::Event(event)) = st.as_ref().and_then(|s| s.get("event")) {
+                        if !self.terminated() {
+                            self.dispatch_card_listeners(event);
+                        }
+                    }
                 }
                 _ => {
                     self.suspended_action = None;
@@ -502,6 +512,10 @@ impl Engine {
         if ops.is_empty() {
             return false;
         }
+        // Set 10006 FAQ: this Act is legal even with no hand card to transform.
+        if a.definition.card_id == 10602210 && self.p(pi).hand.is_empty() {
+            return true;
+        }
         let fused = a.fused_material_ids.len() as i64;
         if ops.iter().any(|op| op.requires_target && !self.has_candidates_for(op, pi, Some(amulet_id), fused)) {
             return false;
@@ -596,6 +610,9 @@ impl Engine {
 
     pub fn selected_enhance_mode(&self, pi: i64, hand_index: usize) -> Option<&'static PlayModeDefinition> {
         let card = &self.p(pi).hand[hand_index];
+        if card.definition.is_follower && self.player_has_emblem_passive(pi, EmblemPassive::SuppressFollowerEnhance) {
+            return None;
+        }
         let mana = self.p(pi).mana;
         let mut best: Option<&'static PlayModeDefinition> = None;
         for m in rb().modes_for(card.card_id()) {
@@ -812,8 +829,11 @@ impl Engine {
     }
 
     pub fn fusion_transform_result<'a>(def: &'a FusionDefinition, mats: &[Card]) -> Option<&'a FusionTransformResult> {
+        Self::fusion_result_at_cost(def, mats, mats.iter().map(|c| c.cost).sum())
+    }
+
+    fn fusion_result_at_cost<'a>(def: &'a FusionDefinition, mats: &[Card], cost: i64) -> Option<&'a FusionTransformResult> {
         let total = mats.len() as i64;
-        let cost: i64 = mats.iter().map(|c| c.cost).sum();
         let mut ids: Vec<i64> = mats.iter().map(|c| c.card_id).collect();
         ids.sort();
         ids.dedup();
@@ -995,9 +1015,13 @@ impl Engine {
             }
             let fused_ids = self.p(pi).hand[fidx].fused_material_ids.clone();
             let existing = self.fusion_material_records(pi, &fused_ids);
-            let mut prospective: Vec<Card> = existing.iter().map(|r| r.definition).collect();
+            let mut prospective: Vec<Card> = existing.iter().map(|r| r.definition)
+                .filter(|&card| deck_filter_matches(&def.material_filter, card))
+                .collect();
             prospective.extend(mats.iter().map(|m| m.definition));
-            let result = Self::fusion_transform_result(def, &prospective).cloned();
+            // Cost branches resolve on this confirmation. Named/count predicates still use eligible receipts.
+            let confirmed_cost = mats.iter().map(|m| m.definition.cost).sum();
+            let result = Self::fusion_result_at_cost(def, &prospective, confirmed_cost).cloned();
             let replacement = result.as_ref().map(|r| match rb().card(r.card_id) {
                 Some(c) => c,
                 None => illegal!("Fusion transform card {} not found", r.card_id),

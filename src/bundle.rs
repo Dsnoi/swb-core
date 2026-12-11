@@ -191,6 +191,37 @@ pub fn is_loaded() -> bool {
     BUNDLE.get().is_some()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imari_fanfare_leaves_nonmatching_rules_untouched() {
+        let mut discard = Op::new(EffectKind::Discard, TargetKind::OwnHand);
+        discard.requires_target = true;
+        let mut draw = Op::new(EffectKind::DrawFiltered, TargetKind::OwnLeader);
+        draw.amount = 1;
+        draw.deck_filter = Some(DeckFilter::default());
+        let mut different_selector = discard.clone();
+        different_selector.hand_filter = Some(HandFilter::default());
+        let mut cost_filtered = draw.clone();
+        cost_filtered.deck_filter.as_mut().unwrap().cost_min = Some(1);
+        let mut already_filtered = draw.clone();
+        already_filtered.deck_filter.as_mut().unwrap().card_type = Some(SPELL_TYPE.into());
+        for (card_id, trigger, selector, draw) in [
+            (10574120, Trigger::SuperEvolve, discard.clone(), draw.clone()),
+            (10571120, Trigger::Fanfare, discard.clone(), draw.clone()),
+            (10574120, Trigger::Fanfare, different_selector, draw),
+            (10574120, Trigger::Fanfare, discard.clone(), cost_filtered),
+            (10574120, Trigger::Fanfare, discard, already_filtered),
+        ] {
+            let operations = Ops::from(vec![OpRef::new(selector), OpRef::new(draw)]);
+            let actual = normalize_rule(RawRule { card_id, trigger, operations: operations.clone() });
+            assert_eq!(actual, operations, "{card_id} {trigger:?}");
+        }
+    }
+}
+
 pub fn load_bundle(path: &str) -> Result<&'static Bundle, String> {
     if let Some(b) = BUNDLE.get() {
         return Ok(b);
@@ -200,6 +231,385 @@ pub fn load_bundle(path: &str) -> Result<&'static Bundle, String> {
     let b = build(raw)?;
     let _ = BUNDLE.set(b);
     Ok(bundle())
+}
+
+const SPELL_TYPE: &str = "法术";
+
+fn normalize_splurge(ops: Ops) -> Ops {
+    let [discard, first, second] = &*ops else { return ops };
+    let mut required = Op::new(EffectKind::Discard, TargetKind::OwnHand);
+    required.requires_target = true;
+    let mut hit = Op::new(EffectKind::DamageUnit, TargetKind::RandomEnemyUnit);
+    hit.amount = 3;
+    if **discard != required || **first != hit || **second != hit {
+        return ops;
+    }
+    required.hand_filter = Some(HandFilter {
+        card_type: Some(SPELL_TYPE.into()),
+        ..HandFilter::default()
+    });
+    Ops::from(vec![OpRef::new(required), first.clone(), second.clone()])
+}
+
+fn normalize_noble(ops: Ops) -> Ops {
+    let [discard, branch] = &*ops else { return ops };
+    let mut required = Op::new(EffectKind::Discard, TargetKind::OwnHand);
+    required.requires_target = true;
+    required.target_key = Some("altruistic_aristocrat_discard".into());
+    let spell_selected = Condition {
+        ctype: ConditionType::TargetCardTypeIs,
+        value: 0,
+        card_type: Some(SPELL_TYPE.into()),
+        keyword: None,
+        board_filter: None,
+        card_filter: None,
+        conditions: vec![],
+        left: None,
+        right: None,
+        operator: None,
+    };
+    let mut heal = Op::new(EffectKind::HealLeader, TargetKind::OwnLeader);
+    heal.amount = 3;
+    let mut replacement = heal.clone();
+    replacement.amount = 6;
+    let mut printed = Op::new(EffectKind::Conditional, TargetKind::OwnLeader);
+    printed.condition_target_key = required.target_key.clone();
+    printed.conditions.push(spell_selected.clone());
+    printed.then_operations = Ops::from(vec![OpRef::new(replacement)]);
+    printed.else_operations = Ops::from(vec![OpRef::new(heal)]);
+    if **discard != required || **branch != printed {
+        return ops;
+    }
+    // Without a remaining hand card, only the independent three-heal sentence applies.
+    let mut has_hand = Op::new(EffectKind::Conditional, TargetKind::OwnLeader);
+    has_hand.conditions.push(Condition {
+        ctype: ConditionType::ControllerHandCountAtLeast,
+        value: 1,
+        card_type: None,
+        ..spell_selected
+    });
+    has_hand.else_operations = branch.else_operations.clone();
+    has_hand.then_operations = ops;
+    Ops::from(vec![OpRef::new(has_hand)])
+}
+
+fn normalize_roar(ops: Ops) -> Ops {
+    let [op] = &*ops else { return ops };
+    let expression = |etype| ValueExpression {
+        etype,
+        value: 0,
+        values: vec![],
+        card_filter: None,
+        board_filter: None,
+        binding_key: None,
+    };
+    let mut amount = expression(ExprType::Add);
+    amount.values = vec![expression(ExprType::ControllerBoardCount), expression(ExprType::OpponentBoardCount)];
+    let mut damage = Op::new(EffectKind::DamageUnit, TargetKind::AllUnits);
+    damage.amount_expr = Some(amount.clone());
+    if **op != damage {
+        return ops;
+    }
+    // Roar counts followers, not every card occupying a board slot.
+    for count in &mut amount.values {
+        count.board_filter = Some(BoardFilter {
+            card_type: Some("\u{968f}\u{4ece}".into()),
+            ..BoardFilter::default()
+        });
+    }
+    damage.amount_expr = Some(amount);
+    Ops::from(vec![OpRef::new(damage)])
+}
+
+fn normalize_imari_fanfare(ops: Ops) -> Ops {
+    let [discard, draw] = &*ops else { return ops };
+    let mut required = Op::new(EffectKind::Discard, TargetKind::OwnHand);
+    required.requires_target = true;
+    let mut printed = Op::new(EffectKind::DrawFiltered, TargetKind::OwnLeader);
+    printed.amount = 1;
+    printed.deck_filter = Some(DeckFilter::default());
+    if **discard != required || **draw != printed {
+        return ops;
+    }
+    // The archived Fanfare omits the printed spell restriction.
+    let mut corrected = (**draw).clone();
+    corrected.deck_filter.as_mut().unwrap().card_type = Some(SPELL_TYPE.into());
+    Ops::from(vec![discard.clone(), OpRef::new(corrected)])
+}
+
+fn normalize_rule(r: RawRule) -> Ops {
+    match (r.card_id, r.trigger) {
+        (10521310, Trigger::Play) => return normalize_splurge(r.operations),
+        (10521110, Trigger::Fanfare) => return normalize_noble(r.operations),
+        (10542310, Trigger::Play) => return normalize_roar(r.operations),
+        (10574120, Trigger::Fanfare) => return normalize_imari_fanfare(r.operations),
+        _ => {}
+    }
+    if (r.card_id, r.trigger) == (10703210, Trigger::Activate) {
+        let mut select = Op::new(EffectKind::SelectTargets, TargetKind::OwnHand);
+        select.target_key = Some("babelon_discard".into());
+        select.requires_target = true;
+        let mut discard = Op::new(EffectKind::Discard, TargetKind::PreviousTarget);
+        discard.target_key = select.target_key.clone();
+        let mut increase = Op::new(EffectKind::IncreaseCountdown, TargetKind::SelfTarget);
+        increase.amount = 1;
+        if let [first, second, third] = &*r.operations {
+            if **first == select && **second == discard && **third == increase {
+                // Saved-target validation does not admit Discard on hand cards.
+                let mut discard = Op::new(EffectKind::Discard, TargetKind::OwnHand);
+                discard.requires_target = true;
+                return Ops::from(vec![OpRef::new(discard), third.clone()]);
+            }
+        }
+        return r.operations;
+    }
+    let chosen_ally_follow_up = match (r.card_id, r.trigger) {
+        (10753110, Trigger::SuperEvolve) => Some((EffectKind::Destroy, TargetKind::RandomEnemyUnit, "bones_selected_ally")),
+        (10653110, Trigger::Fanfare) => Some((EffectKind::EvolveUnit, TargetKind::SelfTarget, "destroyer_selected_ally")),
+        _ => None,
+    };
+    if let Some((kind, target, key)) = chosen_ally_follow_up {
+        let mut ally = Op::new(EffectKind::Destroy, TargetKind::OwnUnit);
+        ally.exclude_source = true;
+        if let [first, second] = &*r.operations {
+            if **first == ally && **second == Op::new(kind, target) {
+                // Bind the selection before attempting to destroy it.
+                ally.target_key = Some(key.into());
+                let mut follow_up = Op::new(EffectKind::Conditional, TargetKind::OwnLeader);
+                follow_up.condition_target_key = ally.target_key.clone();
+                follow_up.then_operations = Ops::from(vec![second.clone()]);
+                return Ops::from(vec![OpRef::new(ally), OpRef::new(follow_up)]);
+            }
+        }
+        return r.operations;
+    }
+    if (r.card_id, r.trigger) == (90051140, Trigger::LastWords) {
+        let mut summon = Op::new(EffectKind::Summon, TargetKind::OwnLeader);
+        summon.card_id = Some(r.card_id);
+        summon.target_key = Some("replacement_zombie".into());
+        let mut remove = Op::new(EffectKind::RemoveAllAbilities, TargetKind::PreviousTarget);
+        remove.target_key = summon.target_key.clone();
+        if let [s, op] = &*r.operations {
+            if **s == summon && **op == remove {
+                // The exact Zombie text and FAQ remove only Last Words.
+                remove.kind = EffectKind::RemoveLastWords;
+                return Ops::from(vec![s.clone(), OpRef::new(remove)]);
+            }
+        }
+        return r.operations;
+    }
+    if (r.card_id, r.trigger) == (10154130, Trigger::Evolve) {
+        let mut damage = Op::new(EffectKind::DamageLeader, TargetKind::AllLeaders);
+        damage.amount = 3;
+        if let [op] = &*r.operations {
+            if **op == damage {
+                // Aragavy's FAQ settles the owner's lethal before the other hit.
+                damage.target = TargetKind::OwnLeader;
+                let mut enemy = damage.clone();
+                enemy.target = TargetKind::EnemyLeader;
+                return Ops::from(vec![OpRef::new(damage), OpRef::new(enemy)]);
+            }
+        }
+        return r.operations;
+    }
+    if (r.card_id, r.trigger) == (10144110, Trigger::Fanfare) {
+        if let [discard, sweep] = &*r.operations {
+            if (discard.kind, discard.target) == (EffectKind::Discard, TargetKind::OwnHand)
+                && (sweep.kind, sweep.target) == (EffectKind::DamageUnit, TargetKind::AllEnemyUnits)
+                && discard.target_key.as_deref() == Some("bandnight_discard")
+                && sweep.amount_expr.as_ref().is_some_and(|e| {
+                    e.etype == ExprType::BoundCardCost && e.binding_key == discard.target_key
+                })
+            {
+                // The FAQ explicitly resolves a zero sweep when there is nothing to discard.
+                let mut zero = (**sweep).clone();
+                zero.amount = 0;
+                zero.amount_expr = None;
+                let mut has_discard = Op::new(EffectKind::Conditional, TargetKind::OwnLeader);
+                has_discard.conditions = vec![Condition {
+                    ctype: ConditionType::ControllerHandCountAtLeast,
+                    value: 1,
+                    keyword: None,
+                    card_type: None,
+                    board_filter: None,
+                    card_filter: None,
+                    conditions: vec![],
+                    left: None,
+                    right: None,
+                    operator: None,
+                }];
+                has_discard.then_operations = r.operations.clone();
+                has_discard.else_operations = Ops::from(vec![OpRef::new(zero)]);
+                return Ops::from(vec![OpRef::new(has_discard)]);
+            }
+        }
+        return r.operations;
+    }
+    // Set 10001: the ACT destroys its source even when the follow-up has no target.
+    let follow_up = match (r.card_id, r.trigger) {
+        (10112210, Trigger::Activate) => Some((EffectKind::BuffUnit, TargetKind::OwnUnit)),
+        (10113210, Trigger::Activate) => Some((EffectKind::ReturnToHand, TargetKind::OwnBoard)),
+        _ => None,
+    };
+    if let Some(expected) = follow_up {
+        if let [destroy, choose] = &*r.operations {
+            if destroy.kind == EffectKind::Destroy
+                && destroy.target == TargetKind::SelfTarget
+                && (choose.kind, choose.target) == expected
+                && choose.requires_target
+            {
+                let mut choose = (**choose).clone();
+                choose.requires_target = false;
+                return Ops::from(vec![destroy.clone(), OpRef::new(choose)]);
+            }
+        }
+        return r.operations;
+    }
+    const RIMAGA: i64 = 10214120;
+    if (r.card_id, r.trigger) == (RIMAGA, Trigger::SuperEvolve) {
+        // Frozen FAQ: the granted ability triggers at either player's turn end.
+        if let [select, grant] = &*r.operations {
+            if select.kind == EffectKind::SelectTargets
+                && grant.kind == EffectKind::GrantTurnEndAbility
+                && grant.target == TargetKind::PreviousTarget
+                && grant.target_key.as_deref() == Some("lymaga_cursed_followers")
+                && grant.target_key == select.target_key
+                && grant.turn_end_ability_timing == Some(TurnEndDestroyTiming::OwnerTurn)
+            {
+                let mut grant = (**grant).clone();
+                grant.turn_end_ability_timing = Some(TurnEndDestroyTiming::AnyTurn);
+                return Ops::from(vec![select.clone(), OpRef::new(grant)]);
+            }
+        }
+        return r.operations;
+    }
+    if (r.card_id, r.trigger) == (10723310, Trigger::Play) {
+        if let [first, second] = &*r.operations {
+            // Caesura's printed Rally sweep adds to the mandatory six damage.
+            let rally = Condition {
+                ctype: ConditionType::ControllerCooperationAtLeast,
+                value: 10,
+                keyword: None,
+                card_type: None,
+                board_filter: None,
+                card_filter: None,
+                conditions: vec![],
+                left: None,
+                right: None,
+                operator: None,
+            };
+            let mut base = Op::new(EffectKind::DamageUnit, TargetKind::EnemyUnit);
+            base.amount = 6;
+            base.requires_target = true;
+            base.conditions.push(Condition {
+                ctype: ConditionType::Not,
+                value: 0,
+                conditions: vec![rally.clone()],
+                ..rally.clone()
+            });
+            let mut sweep = Op::new(EffectKind::DamageUnit, TargetKind::AllEnemyUnits);
+            sweep.conditions.push(rally);
+            sweep.amount_expr = Some(ValueExpression {
+                etype: ExprType::ControllerBoardCount,
+                value: 0,
+                values: vec![],
+                card_filter: None,
+                board_filter: Some(BoardFilter {
+                    card_type: Some("\u{968f}\u{4ece}".into()),
+                    ..BoardFilter::default()
+                }),
+                binding_key: None,
+            });
+            if **first == base && **second == sweep {
+                base.conditions.clear();
+                return Ops::from(vec![OpRef::new(base), second.clone()]);
+            }
+        }
+        return r.operations;
+    }
+    const RUSTY: i64 = 10022120;
+    if (r.card_id, r.trigger) != (RUSTY, Trigger::SuperEvolve) {
+        return r.operations;
+    }
+    // Frozen Basic 10022120 (both faces): draw all Rustys, then grant them Storm.
+    // Match the shipped pair exactly so other bundles' rules are not rewritten.
+    let mut draw = Op::new(EffectKind::DrawFiltered, TargetKind::OwnLeader);
+    draw.amount = 3;
+    draw.deck_filter = Some(DeckFilter {
+        card_id: Some(RUSTY),
+        ..DeckFilter::default()
+    });
+    draw.target_key = Some("drawn_rustys".into());
+    let mut storm = Op::new(EffectKind::AddKeyword, TargetKind::PreviousTarget);
+    storm.target_key = draw.target_key.clone();
+    storm.keyword = Some(Rt::Storm.as_str().into());
+    if let [first, second] = &*r.operations {
+        if **first == draw && **second == storm {
+            draw.kind = EffectKind::DrawFilteredAll;
+            draw.amount = 0;
+            return Ops::from(vec![OpRef::new(draw), second.clone()]);
+        }
+    }
+    r.operations
+}
+
+fn normalize_listener(card_id: i64, mut d: CardListenerDefinition) -> CardListenerDefinition {
+    if matches!(card_id, 10731310 | 10733310) && d.card_id == card_id {
+        // Slave Call and Glutton Spell have no end-of-turn limit on their Rite discount.
+        let mut discount = Op::new(EffectKind::ChangeCost, TargetKind::SelfTarget);
+        discount.mode = Some(CostChangeMode::Add);
+        discount.amount = -1;
+        discount.duration = ModifierDuration::UntilEndOfTurn;
+        if d.zone == ListenerZone::Hand
+            && d.event == EventType::EarthRiteActivated
+            && d.event_scope == EventScope::OwnerEvent
+            && d.turn_scope == TurnScope::AnyTurn
+            && d.source_relation == SourceRelation::Any
+            && d.conditions.is_empty()
+            && d.event_filter.is_none()
+            && !d.once_per_turn
+            && d.max_activations.is_none()
+        {
+            if let [op] = &*d.operations {
+                if **op == discount {
+                    discount.duration = ModifierDuration::Permanent;
+                    d.operations = Ops::from(vec![OpRef::new(discount)]);
+                }
+            }
+        }
+        return d;
+    }
+    const ORMELIO: i64 = 10964120;
+    if (card_id, d.card_id, d.zone, d.event, d.event_scope)
+        != (ORMELIO, ORMELIO, ListenerZone::Board, EventType::AmuletDestroyed, EventScope::OwnerEvent)
+        || d.operations.len() != 3
+    {
+        return d;
+    }
+    // Ormelio's printed cycle returns to phase 1 after phase 3. Recognize
+    // only its shipped 1..=30 branch predicates; leave other rules alone.
+    let mut operations = Vec::with_capacity(3);
+    for (phase, op) in (1..=3).zip(d.operations.iter()) {
+        let [any] = op.conditions.as_slice() else { return d };
+        if op.kind != EffectKind::Conditional
+            || any.ctype != ConditionType::Any
+            || any.conditions.len() != 10
+            || !any.conditions.iter().zip((phase..=30).step_by(3)).all(|(c, n)| {
+                c.ctype == ConditionType::ListenerActivationCountEquals && c.value == n
+            })
+        {
+            return d;
+        }
+        let mut predicate = any.clone();
+        predicate.ctype = ConditionType::ListenerThreeStepPhaseEquals;
+        predicate.value = phase;
+        predicate.conditions.clear();
+        let mut op = (**op).clone();
+        op.conditions = vec![predicate];
+        operations.push(OpRef::new(op));
+    }
+    d.operations = Ops::from(operations);
+    d
 }
 
 fn build(raw: RawBundle) -> Result<Bundle, String> {
@@ -262,7 +672,7 @@ fn build(raw: RawBundle) -> Result<Bundle, String> {
     }
     let mut rules = HashMap::default();
     for r in raw.rules {
-        rules.insert((r.card_id, r.trigger), r.operations);
+        rules.insert((r.card_id, r.trigger), normalize_rule(r));
     }
     let mut emblem_defs = HashMap::default();
     let mut emblem_order = Vec::new();
@@ -291,7 +701,7 @@ fn build(raw: RawBundle) -> Result<Bundle, String> {
         listener_defs: raw
             .listener_defs
             .into_iter()
-            .map(|(k, v)| (k, v.into_iter().map(|d| &*Box::leak(Box::new(d))).collect()))
+            .map(|(k, v)| (k, v.into_iter().map(|d| &*Box::leak(Box::new(normalize_listener(k, d)))).collect()))
             .collect(),
         intrinsic_keyword_defs: raw
             .intrinsic_keyword_defs

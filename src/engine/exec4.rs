@@ -219,10 +219,12 @@ impl Engine {
             p.hand_entity_ids.remove(idx);
             let n = p.deck.len() as i64;
             let pos = self.rng.randint(0, n) as usize;
-            self.pm(controller).deck.insert(pos, DeckEntry::plain(hc.definition));
+            let def = hc.definition;
+            let entry = DeckEntry::from_hand(hc);
+            self.pm(controller).deck.insert(pos, entry);
             let mut ev = GameEvent::new(EventType::CardReturnedToDeck, controller);
             ev.source_id = Some(tid);
-            ev.metadata = dict! {"source" => Val::Card(hc.definition)};
+            ev.metadata = dict! {"source" => Val::Card(def)};
             self.emit(ev);
             return;
         }
