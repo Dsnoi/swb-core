@@ -63,27 +63,23 @@ impl Engine {
     ) {
         let frame = self.fr(fid);
         let controller = frame.controller;
-        // The source slot alone can name a crest's event publisher instead of its ability holder.
-        let source = frame.source_entity_id.filter(|&id| {
+        let ability_source = frame.source_entity_id.filter(|&id| {
+            self.p(controller).board.iter().filter_map(BoardCard::as_unit).any(|u| {
+                u.entity_id == id && u.definition.card_id == frame.source_card_id
+                    && u.health > 0 && Some(u.oid) == frame.ability_source_oid
+            })
+        });
+        // Keep the existing event attribution for board listeners and frozen turn-end abilities.
+        let source = ability_source.filter(|&id| {
             let board_listener = frame.listener_activation_zone.as_deref() == Some("board")
                 && frame.listener_activation_entity_id == Some(id);
             let turn_end_oid = frame.source_snapshot.as_ref()
                 .filter(|s| s.entity_id == id && s.controller == controller && s.card_id == frame.source_card_id)
                 .and_then(|s| s.turn_end_follower_oid);
-            (board_listener || turn_end_oid.is_some()) && self.p(controller).board.iter().any(|entry| {
-                entry.as_unit().is_some_and(|u| {
-                    u.entity_id == id && u.definition.card_id == frame.source_card_id && u.health > 0
-                        && (board_listener || turn_end_oid == Some(u.oid))
-                })
-            })
+            board_listener || (turn_end_oid.is_some() && turn_end_oid == frame.ability_source_oid)
         });
         let result = self.apply_damage(source, target, amount, dt, controller, target_player_index);
-        if let Some(id) = source.filter(|&id| result.actual_amount > 0 && self.find_unit(id).ambush_active) {
-            self.find_unit_mut(id).remove_keyword(Rt::Ambush, "permanent", None);
-            let mut ev = GameEvent::new(EventType::AmbushLost, controller);
-            ev.source_id = Some(id);
-            self.emit(ev);
-        }
+        self.ability_damage_breaks_ambush(ability_source, result.actual_amount);
     }
 
     /// `apply_damage(source, target, amount, type, controller, attacker=, target_player_index=)`.
@@ -132,8 +128,10 @@ impl Engine {
     }
 
     pub fn effect_destroy_immunity_active(&self, t: &Unit) -> bool {
-        !t.printed_abilities_removed
-            && (t.effect_destroy_immunity || rb().cannot_be_destroyed_by_effects(t.definition.card_id))
+        // remove_all_abilities() clears the granted flag, so a set flag means it was granted after any
+        // silence (same model as granted_last_words in death.rs); only the printed passive is gated.
+        t.effect_destroy_immunity
+            || (!t.printed_abilities_removed && rb().cannot_be_destroyed_by_effects(t.definition.card_id))
     }
 
     pub fn attempt_effect_destroy_unit(
@@ -161,7 +159,7 @@ impl Engine {
                 "source_card_id" => source_card_id,
                 "protected_card_id" => t.definition.card_id,
                 "printed_ability" => printed,
-                "granted_ability" => !t.printed_abilities_removed && t.effect_destroy_immunity,
+                "granted_ability" => t.effect_destroy_immunity,
             };
             if let Some(a) = ability {
                 md.set("ability", a);
@@ -285,13 +283,16 @@ impl Engine {
                 }
             }
         }
-        // Both combat legs have a damage source, but only one initiated the attack.
-        if actual > 0 && dt == DamageType::Combat && controller == self.current_player() {
+        // Drain: only combat damage dealt by a follower on its owner's turn (never the
+        // defender's counter-damage); the heal is the damage dealt after prevention, so
+        // overkill counts in full while a consumed barrier heals nothing.
+        let drain_dealt = if barrier_consumed { 0 } else { amount };
+        if dt == DamageType::Combat && drain_dealt > 0 {
             if let Some(a) = attacker {
-                if self.find_unit(a).has_rt(Rt::Drain) {
+                if self.find_unit(a).has_rt(Rt::Drain) && self.entity_owner(a) == self.state.active_player {
                     let owner = self.entity_owner(a);
                     let acard = self.find_unit(a).definition.card_id;
-                    let heal = actual.min(health_before);
+                    let heal = drain_dealt;
                     let p = self.pm(owner);
                     let bh = p.health;
                     p.health = (p.health + heal).min(p.max_health);
@@ -355,6 +356,25 @@ impl Engine {
             barrier_consumed,
             lethal,
         }
+    }
+
+    /// Ambush is lost when the follower attacks (turns.rs) or deals damage with its own
+    /// ability. `source_entity_id` must be the follower whose ability is resolving (callers
+    /// pass None for emblem frames, whose source is the triggering event's source); spells,
+    /// amulets and departed units never match, and taking damage never removes Ambush.
+    pub fn ability_damage_breaks_ambush(&mut self, source_entity_id: Option<i64>, amount: i64) {
+        let sid = match source_entity_id {
+            Some(s) if amount > 0 => s,
+            _ => return,
+        };
+        if !self.try_find_board_entity(sid).and_then(|e| e.as_unit()).map_or(false, |u| u.ambush_active) {
+            return;
+        }
+        let owner = self.entity_owner(sid);
+        self.find_unit_mut(sid).remove_keyword(Rt::Ambush, "permanent", None);
+        let mut ev = GameEvent::new(EventType::AmbushLost, owner);
+        ev.source_id = Some(sid);
+        self.emit(ev);
     }
 
     fn leader_damage_modifier_active(&self, m: &LeaderDamageModifier) -> bool {
@@ -433,12 +453,12 @@ impl Engine {
         self.emit(ev);
         if let Some(s) = source_unit.filter(|_| dt == DamageType::Combat) {
             let has_drain = self.try_find_board_entity(s).and_then(|e| e.as_unit()).map_or(false, |u| u.has_rt(Rt::Drain));
-            if has_drain {
+            if has_drain && self.entity_owner(s) == self.state.active_player {
                 let owner = self.entity_owner(s);
                 let scard = self.find_unit(s).definition.card_id;
                 let p = self.pm(owner);
                 let bh = p.health;
-                p.health = (p.health + actual).min(p.max_health);
+                p.health = (p.health + modified).min(p.max_health);
                 let ah = p.health - bh;
                 let mut ev = GameEvent::new(EventType::DrainHealed, owner);
                 ev.source_id = Some(s);

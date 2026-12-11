@@ -147,6 +147,7 @@ pub struct DeathRecord {
     pub source_entity_id: Option<i64>,
     pub board_position: i64,
     pub allows_last_words: bool,
+    pub allows_printed_last_words: bool,
     /// frozenset of keyword strings (sorted).
     pub effective_keywords: Vec<Str>,
     pub attack: Option<i64>,
@@ -239,6 +240,18 @@ impl DestroyedAmuletRecord {
             play_mode_id,
             summon_countdown,
         }
+    }
+    pub fn effective_cost(&self) -> i64 {
+        if let Some(mid) = &self.play_mode_id {
+            if let Some(m) = crate::bundle::bundle()
+                .modes_for(self.definition.card_id)
+                .iter()
+                .find(|m| m.mode_id == *mid)
+            {
+                return m.cost;
+            }
+        }
+        self.definition.cost
     }
 }
 
@@ -428,6 +441,10 @@ impl DeckEntry {
         let mods = (mods != DeckMods::default()).then(|| Box::new(mods));
         Self { card, mods }
     }
+    /// Preserve the hand card's modifiers when returning a borrowed card to the deck.
+    pub fn from_hand_card(card: &HandCard) -> Self {
+        Self::from_hand(card.clone())
+    }
     pub(crate) fn expire_modifiers(&mut self, durations: &[&'static str], pi: i64) {
         if let Some(mods) = &mut self.mods {
             for &duration in durations {
@@ -446,7 +463,7 @@ impl DeckEntry {
         match &self.mods {
             None => self.card.cost,
             Some(m) => (apply_cost_modifiers(self.card.cost, &m.cost_modifiers)
-                - m.spellboost_count * self.card.sb_reduction).max(0),
+                - m.spellboost_count.max(0) * self.card.sb_reduction).max(0),
         }
     }
     pub fn attack(&self) -> Option<i64> {
@@ -903,8 +920,11 @@ impl Unit {
                 self.rush_only = false;
             }
             Rt::Rush if self.attacks_remaining > 0 => {
+                // Rush only lifts summoning sickness for follower attacks; a unit that could
+                // already attack the leader (e.g. on board since an earlier turn) keeps it.
+                let could_attack_leader = self.can_attack && !self.rush_only;
                 self.set_attack_ready(true);
-                self.rush_only = self.can_attack && !self.has_rt(Rt::Storm);
+                self.rush_only = self.can_attack && !could_attack_leader && !self.has_rt(Rt::Storm);
             }
             _ => {}
         }
@@ -1053,6 +1073,15 @@ impl Unit {
     pub fn has_aura(&self) -> bool {
         self.has_rt(Rt::Aura)
     }
+    /// Undead tribe (亡者, tribe_id = 6) granted by Reanimate in addition to printed tribe.
+    #[inline]
+    pub fn has_tribe_id(&self, tribe_id: i64) -> bool {
+        self.definition.tribe_id == tribe_id || (self.origin == CardOrigin::Reanimated && tribe_id == 6)
+    }
+    #[inline]
+    pub fn has_tribe_name(&self, tribe_name: &str) -> bool {
+        &*self.definition.tribe_name == tribe_name || (self.origin == CardOrigin::Reanimated && tribe_name == "亡者")
+    }
     pub fn can_attack_leader(&self) -> bool {
         if self.attack_restrictions.iter().any(|r| {
             matches!(r.restriction, AttackRestriction::CannotAttack | AttackRestriction::CannotAttackLeader)
@@ -1141,6 +1170,18 @@ impl Amulet {
             pending_destroy: false,
         }
     }
+    pub fn effective_base_cost(&self) -> i64 {
+        if let Some(mid) = &self.play_mode_id {
+            if let Some(m) = crate::bundle::bundle()
+                .modes_for(self.definition.card_id)
+                .iter()
+                .find(|m| m.mode_id == *mid)
+            {
+                return m.cost;
+            }
+        }
+        self.definition.cost
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1170,6 +1211,20 @@ impl BoardCard {
         match self {
             BoardCard::Unit(u) => u.definition,
             BoardCard::Amulet(a) => a.definition,
+        }
+    }
+    #[inline]
+    pub fn effective_card_type(&self) -> &'static str {
+        match self {
+            BoardCard::Unit(_) => "随从",
+            BoardCard::Amulet(_) => "护符",
+        }
+    }
+    #[inline]
+    pub fn effective_base_cost(&self) -> i64 {
+        match self {
+            BoardCard::Unit(u) => u.definition.cost,
+            BoardCard::Amulet(a) => a.effective_base_cost(),
         }
     }
     pub fn origin(&self) -> CardOrigin {
@@ -1286,6 +1341,19 @@ impl EmblemInstance {
             self.once_per_turn_used.push(ti);
         }
     }
+    pub fn undo_activation(&mut self, trigger_index: usize) {
+        let ti = trigger_index as i64;
+        if let Some(pos) = self.activation_counts.iter().position(|(k, _)| *k == ti) {
+            if self.activation_counts[pos].1 > 1 {
+                self.activation_counts[pos].1 -= 1;
+            } else {
+                self.activation_counts.remove(pos);
+            }
+        }
+        if self.definition.triggers[trigger_index].once_per_turn {
+            self.once_per_turn_used.retain(|&x| x != ti);
+        }
+    }
     pub fn reset_turn_limits(&mut self) {
         self.once_per_turn_used.clear();
     }
@@ -1384,7 +1452,7 @@ pub struct PlayerState {
     pub follower_leader_attacks_last_turn: i64,
     /// Cards played this match (not fingerprinted upstream).
     pub played_cards: Hist<Card>,
-    /// Ascending (play index, original cost) overrides for Accelerate plays.
+    /// Ascending (play index, original cost) overrides for alternate-cost plays.
     pub played_original_costs: Hist<(usize, i64)>,
     pub cooperation: i64,
     pub shadows: i64,
@@ -1606,6 +1674,7 @@ pub struct SourceStateSnapshot {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EffectFrame {
+    pub(crate) ability_source_oid: Option<u64>,
     /// Stable handle (not part of upstream state / fingerprint).
     pub fid: u64,
     pub controller: i64,
@@ -1658,11 +1727,17 @@ pub struct EffectFrame {
     pub expiring_emblem_owner: Option<i64>,
     pub expiring_emblem_entity_id: Option<i64>,
     pub amulet_activation: bool,
+    /// Set on the fanfare frame of a follower played from hand (inherited by
+    /// its sub-frames): real-client verified (V07a/V07b) that Rally checks in a
+    /// played follower's fanfare evaluate against the pre-play Rally count,
+    /// excluding both the follower itself and copies summoned during its fanfare.
+    pub rally_override: Option<i64>,
 }
 
 impl EffectFrame {
     pub fn new(controller: i64, source_card: Card, source_entity_id: Option<i64>, operations: Ops) -> Self {
         EffectFrame {
+            ability_source_oid: None,
             fid: 0,
             controller,
             source_card_id: source_card.card_id,
@@ -1711,6 +1786,7 @@ impl EffectFrame {
             expiring_emblem_owner: None,
             expiring_emblem_entity_id: None,
             amulet_activation: false,
+            rally_override: None,
         }
     }
     pub fn binding_snapshots(&self, key: &str) -> Option<&Vec<BoundTargetSnapshot>> {

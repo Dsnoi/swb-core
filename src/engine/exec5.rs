@@ -118,13 +118,19 @@ impl Engine {
         t.max_health = fresh.max_health;
         t.origin = fresh.origin;
         t.source_origin = fresh.source_origin;
+        // The transformed follower is a different follower that has just entered play
+        // (client BTT_10531065-66, BattlePuzzleHint_0138): attacks used and summoning
+        // sickness reset; Storm/Rush of the new form is applied by synchronize_keyword_state.
         t.attacks_remaining = fresh.attacks_remaining;
-        t.wait_after_board_transform();
+        t.can_attack = fresh.can_attack;
+        t.waiting_after_transform = fresh.waiting_after_transform;
         t.evolved = false;
         t.super_evolved = false;
         t.super_evolved_turn = None;
+        t.rush_only = fresh.rush_only;
         t.barrier_charges = fresh.barrier_charges;
         t.ambush_active = fresh.ambush_active;
+        t.summoned_this_turn = fresh.summoned_this_turn;
         t.permanent_keywords = 0;
         t.temporary_keywords.clear();
         t.removed_keywords = 0;

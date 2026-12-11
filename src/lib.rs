@@ -16,6 +16,11 @@ pub mod env;
 pub mod obs;
 pub mod batch;
 pub mod search;
+pub mod talloc;
+
+#[cfg(feature = "talloc")]
+#[global_allocator]
+static GLOBAL: talloc::ThreadCache = talloc::ThreadCache;
 
 #[cfg(feature = "python")]
 mod py;

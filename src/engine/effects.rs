@@ -120,6 +120,7 @@ impl Engine {
         c.source_snapshot = f.source_snapshot.as_ref();
         c.attack_target_entity_id = f.attack_target_entity_id;
         c.bound_target_snapshots = Some(&f.target_binding_snapshots);
+        c.rally_override = f.rally_override;
         c
     }
 
@@ -471,8 +472,8 @@ impl Engine {
                 let sid = self.fr(fid).source_entity_id;
                 let mut cands = target_candidates(&op, controller, &self.state.players, sid);
                 if condition_state == Partial::DependsOnTarget {
-                    let fc = self.fr(fid).fusion_materials.len() as i64;
-                    cands.retain(|&e| self.target_conditions_met(&op.conditions, e, controller, sid, fc));
+                    let frame = self.fr(fid);
+                    cands.retain(|&id| self.frame_target_conditions_met(&op, frame, id));
                 }
                 if cands.is_empty() {
                     self.frm(fid).next_index += 1;
@@ -516,8 +517,8 @@ impl Engine {
                     cands.retain(|&id| self.find_unit(id).health > 0);
                 }
                 if condition_state == Partial::DependsOnTarget {
-                    let fc = self.fr(fid).fusion_materials.len() as i64;
-                    cands.retain(|&e| self.target_conditions_met(&op.conditions, e, controller, sid, fc));
+                    let frame = self.fr(fid);
+                    cands.retain(|&id| self.frame_target_conditions_met(&op, frame, id));
                 }
                 if op.exclude_attack_target {
                     if let Some(at) = self.fr(fid).attack_target_entity_id {
@@ -776,12 +777,25 @@ impl Engine {
     }
 
     pub fn target_exists_for(&self, op: &Op, controller: i64, sid: Option<i64>, fusion_count: i64) -> bool {
-        let cs = {
-            let mut c = self.ectx(controller);
-            c.source_entity_id = sid;
-            c.source_fusion_count = fusion_count;
-            evaluate_conditions_without_target(&op.conditions, &c)
-        };
+        let mut ctx = self.ectx(controller);
+        ctx.source_entity_id = sid;
+        ctx.source_fusion_count = fusion_count;
+        self.target_exists_in_context(op, ctx, |id| self.target_conditions_met(&op.conditions, id, controller, sid, fusion_count))
+    }
+
+    pub(super) fn frame_target_exists(&self, op: &Op, frame: &EffectFrame) -> bool {
+        self.target_exists_in_context(op, self.bctx(frame, None), |id| self.frame_target_conditions_met(op, frame, id))
+    }
+
+    fn frame_target_conditions_met(&self, op: &Op, frame: &EffectFrame, id: i64) -> bool {
+        let ctx = self.bctx(frame, Some(id));
+        op.conditions.iter().all(|condition| evaluate_condition(condition, Some(&ctx)))
+    }
+
+    fn target_exists_in_context(&self, op: &Op, ctx: EvalContext<'_>, matches: impl Fn(i64) -> bool) -> bool {
+        let controller = ctx.controller;
+        let sid = ctx.source_entity_id;
+        let cs = evaluate_conditions_without_target(&op.conditions, &ctx);
         if cs == Partial::False {
             return false;
         }
@@ -805,7 +819,7 @@ impl Engine {
             cands = self.not_enemy_ambush(cands, controller);
         }
         if cs == Partial::DependsOnTarget {
-            cands.retain(|&e| self.target_conditions_met(&op.conditions, e, controller, sid, fusion_count));
+            cands.retain(|&id| matches(id));
         }
         !cands.is_empty()
             || (cs != Partial::DependsOnTarget
@@ -846,8 +860,7 @@ impl Engine {
         if !op.conditions.is_empty() {
             let cands = target_candidates(op, controller, &self.state.players, sid);
             let mut cands = self.not_enemy_ambush(cands, controller);
-            let fc = f.fusion_materials.len() as i64;
-            cands.retain(|&e| self.target_conditions_met(&op.conditions, e, controller, sid, fc));
+            cands.retain(|&id| self.frame_target_conditions_met(op, f, id));
             options = build_choice_options(&self.state.players, &cands);
             let cs = evaluate_conditions_without_target(&op.conditions, &self.bctx(f, None));
             if cs != Partial::DependsOnTarget {
@@ -858,8 +871,10 @@ impl Engine {
     }
 
     pub fn resolved_target_count(&self, op: &Op, fid: u64) -> i64 {
-        let f = self.fr(fid);
-        self.requested_target_count_for(op, f.controller, f.source_entity_id)
+        match &op.target_count_expr {
+            None => op.target_count,
+            Some(expr) => evaluate_expression(Some(expr), Some(&self.bctx(self.fr(fid), None))).max(0),
+        }
     }
 
     fn effective_target_count(&self, op: &Op, fid: u64, n_options: usize) -> i64 {
@@ -1059,7 +1074,7 @@ impl Engine {
             controller: self.entity_owner(tid),
             zone: "board".into(),
             card_id: d.card_id,
-            card_type: d.card_type.clone(),
+            card_type: e.effective_card_type().into(),
             card_name: d.name.clone(),
             cost: d.cost,
             definition: d,

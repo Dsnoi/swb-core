@@ -575,6 +575,10 @@ pub fn death_record_fp(r: Option<&DeathRecord>) -> Value {
     if r.departed_type_added {
         value.as_array_mut().unwrap().push(json!(true));
     }
+    // The extra field distinguishes a granted-only record without changing old fingerprints.
+    if r.allows_last_words != r.allows_printed_last_words {
+        value.as_array_mut().unwrap().push(json!(r.allows_printed_last_words));
+    }
     value
 }
 
@@ -868,6 +872,9 @@ impl<'a> Fp<'a> {
         if let Some(matched) = f.event_board_cost_match {
             value["event_board_cost_match"] = json!(matched);
         }
+        if let Some(rally) = f.rally_override {
+            value["rally_override"] = json!(rally);
+        }
         if f.event_source_object.as_ref()
             .and_then(|o| self.e.resolve_object(o))
             .and_then(BoardCard::as_unit)
@@ -924,7 +931,11 @@ impl<'a> Fp<'a> {
             "deferred_death_batches": Value::Array(e.deferred_death_batches.iter().map(|(b, rs)| json!([death_batch_fp(Some(b)), Value::Array(rs.iter().map(|r| death_record_fp(Some(r))).collect())])).collect()),
             "suspended_action": match e.suspended_action { None => Value::Null, Some(a) => s(a) },
             "suspended_action_state": match &e.suspended_action_state { None => Value::Null, Some(d) => self.dict(d) },
-            "suspended_event_state": match &e.suspended_event_state { None => Value::Null, Some(d) => self.dict(d) },
+            "suspended_event_state": match e.suspended_event_stack.as_slice() {
+                [] => Value::Null,
+                [d] => self.dict(d),
+                stack => Value::Array(stack.iter().map(|d| self.dict(d)).collect()),
+            },
             "spellboost_pending": oi(e.spellboost_pending),
             "pending_spellboost_player": e.pending_spellboost_player,
             "pending_spellboost_source_card_id": e.pending_spellboost_source_card_id,

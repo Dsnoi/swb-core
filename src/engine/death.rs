@@ -10,10 +10,15 @@ use crate::internal;
 
 impl Engine {
     pub fn event_trigger_batch_active(&self) -> bool {
-        if self.suspended_event_state.is_none() {
+        if self.suspended_event_stack.is_empty() {
             return false;
         }
         self.state.effect_stack.iter().any(|f| f.emblem_batch_id.is_some() || f.listener_batch_id.is_some())
+    }
+
+    #[inline]
+    pub fn has_active_effect_ops(&self) -> bool {
+        self.state.effect_stack.iter().any(|f| (f.next_index as usize) < f.operations.len())
     }
 
     pub fn begin_last_words_deferral(&mut self) {
@@ -33,7 +38,7 @@ impl Engine {
                 self.suspended_batch = Some(b);
                 self.suspended_lw_records = lw;
             }
-            self.stabilize();
+            self.stabilize_pending();
             if self.state.pending_choice.is_some() {
                 return false;
             }
@@ -45,6 +50,11 @@ impl Engine {
     }
 
     pub fn stabilize(&mut self) {
+        self.stabilize_pending();
+        self.try_flush_deferred_death_batches();
+    }
+
+    fn stabilize_pending(&mut self) {
         if self.stabilizing || self.state.pending_choice.is_some() || self.event_trigger_batch_active() {
             return;
         }
@@ -74,6 +84,20 @@ impl Engine {
         self.stabilizing = true;
         self.do_stabilize(Some(followup));
         self.stabilizing = false;
+        self.try_flush_deferred_death_batches();
+    }
+
+    fn try_flush_deferred_death_batches(&mut self) {
+        if !self.terminated()
+            && !self.stabilizing
+            && !self.defer_last_words
+            && self.state.effect_stack.is_empty()
+            && self.state.pending_choice.is_none()
+            && !self.event_trigger_batch_active()
+            && !self.deferred_death_batches.is_empty()
+        {
+            self.flush_deferred_death_batches();
+        }
     }
 
     fn resume_death_batch(&mut self) {
@@ -144,8 +168,9 @@ impl Engine {
             if self.terminated() {
                 return;
             }
+            let defer_lw = self.defer_last_words || !self.state.effect_stack.is_empty();
             if self.state.pending_choice.is_some() {
-                if self.defer_last_words {
+                if defer_lw {
                     self.deferred_death_batches.push((batch, lw));
                 } else {
                     self.suspended_batch = Some(batch);
@@ -153,7 +178,7 @@ impl Engine {
                 }
                 return;
             }
-            if self.defer_last_words {
+            if defer_lw {
                 self.deferred_death_batches.push((batch, lw));
                 continue;
             }
@@ -164,7 +189,9 @@ impl Engine {
                 return;
             }
         }
-        self.check_game_over();
+        if !self.has_active_effect_ops() {
+            self.check_game_over();
+        }
     }
 
     fn record_death_batch(&mut self, batch: &DeathBatch) -> Vec<DeathRecord> {
@@ -199,8 +226,15 @@ impl Engine {
         let mut banish_replacements = 0;
         let batch_id = self.state.death_queue.len() as i64 + 1;
         for pi in 0..2i64 {
-            let snapshot: Vec<BoardCard> = self.p(pi).board.clone();
-            for (pos, entity) in snapshot.iter().enumerate() {
+            // Keep the original board positions while snapshotting only entities that will leave.
+            let snapshot: Vec<_> = self.p(pi).board.iter().enumerate().filter_map(|(pos, entity)| {
+                match entity {
+                    BoardCard::Unit(u) if u.health <= 0 => Some((pos, entity.clone())),
+                    BoardCard::Amulet(a) if a.pending_destroy => Some((pos, entity.clone())),
+                    _ => None,
+                }
+            }).collect();
+            for &(pos, ref entity) in &snapshot {
                 match entity {
                     BoardCard::Unit(u) if u.health <= 0 => {
                         let cause = match death_cause_get(&self.death_causes, u.entity_id) {
@@ -215,6 +249,7 @@ impl Engine {
                             banish_replacements += 1;
                             continue;
                         }
+                        let allows_printed_lw = !(u.printed_abilities_removed || u.last_words_removed);
                         let record = DeathRecord {
                             owner: pi,
                             entity_id: u.entity_id,
@@ -227,7 +262,8 @@ impl Engine {
                             source_player: None,
                             source_entity_id: None,
                             board_position: pos as i64,
-                            allows_last_words: !(u.printed_abilities_removed || u.last_words_removed),
+                            allows_last_words: allows_printed_lw || !u.granted_last_words.is_empty(),
+                            allows_printed_last_words: allows_printed_lw,
                             effective_keywords: u.effective_keywords().into_iter().map(Str::from).collect(),
                             attack: Some(u.attack),
                             health: Some(u.health),
@@ -270,6 +306,7 @@ impl Engine {
                             source_entity_id: None,
                             board_position: pos as i64,
                             allows_last_words: true,
+                            allows_printed_last_words: true,
                             effective_keywords: vec![],
                             attack: None,
                             health: None,
@@ -408,11 +445,15 @@ impl Engine {
         ev.source_id = Some(r.entity_id);
         ev.metadata = self.death_event_metadata(b, r);
         self.emit(ev);
-        let mut ops: Vec<OpRef> = rb().operations_for(r.card_id, Trigger::LastWords).to_vec();
+        let mut ops: Vec<OpRef> = if r.allows_printed_last_words {
+            rb().operations_for(r.card_id, Trigger::LastWords).to_vec()
+        } else {
+            vec![]
+        };
         for g in &r.granted_last_words {
             ops.extend(g.iter().cloned());
         }
-        if ops.is_empty() && &*r.card_type == "护符" {
+        if ops.is_empty() && r.allows_printed_last_words && &*r.card_type == "护符" {
             ops = rb().operations_for(r.card_id, Trigger::CountdownExpired).to_vec();
         }
         if !ops.is_empty() {
@@ -434,7 +475,11 @@ impl Engine {
         }
         let dead: Vec<i64> = (0..2).filter(|&i| self.p(i).health <= 0).collect();
         if !dead.is_empty() {
-            self.state.winner = if dead.len() == 2 { None } else { Some(1 - dead[0]) };
+            self.state.winner = if dead.len() == 2 {
+                Some(1 - self.state.active_player)
+            } else {
+                Some(1 - dead[0])
+            };
             self.state.phase = Phase::Finished;
         }
         // Upstream checks `not self.logs[-1].startswith(...)`; with text logs
@@ -477,7 +522,8 @@ impl Engine {
             "source" => snap,
             "definition" => Val::Card(def),
             "card_id" => def.card_id,
-            "card_type" => Val::Str(def.card_type.clone()),
+            "card_type" => entity.effective_card_type(),
+            "base_cost" => entity.effective_base_cost(),
             "owner" => owner,
             "cause" => "banish",
         };

@@ -39,6 +39,7 @@ impl Engine {
             c.attack_target_entity_id = f.attack_target_entity_id;
             c.target_snapshot = target_snapshot.as_ref();
             c.bound_target_snapshots = Some(&f.target_binding_snapshots);
+            c.rally_override = f.rally_override;
             if target_snapshot.is_none() {
                 evaluate_conditions_without_target(&effect.conditions, &c) == Partial::True
             } else {
@@ -71,7 +72,7 @@ impl Engine {
 
     pub fn execute_target_exists(&mut self, effect: &OpRef, fid: u64) {
         let f = self.fr(fid).clone();
-        let exists = self.target_exists_for(effect, f.controller, f.source_entity_id, f.fusion_materials.len() as i64);
+        let exists = self.frame_target_exists(effect, &f);
         let branch = if exists { &effect.then_operations } else { &effect.else_operations };
         if !branch.is_empty() {
             let label = format!("{}/target_exists", f.label);
@@ -90,6 +91,7 @@ impl Engine {
                 let mut c = self.ectx(f.controller);
                 c.source_entity_id = f.source_entity_id;
                 c.source_fusion_count = f.fusion_materials.len() as i64;
+                c.rally_override = f.rally_override;
                 if evaluate_conditions_without_target(&o.conditions, &c) != Partial::True {
                     continue;
                 }
@@ -298,12 +300,13 @@ impl Engine {
         }
     }
 
+    /// 「使所有纹章消失」: banish is not destruction, so emblem 谢幕曲 never fire here
+    /// (only countdown expiry and explicit 破坏 via `execute_remove_emblem` do).
     pub fn execute_remove_all_emblems(&mut self, _fid: u64, target_id: Option<i64>) {
         if !is_leader_target_id(target_id) {
             illegal!("REMOVE_ALL_EMBLEMS requires a leader target");
         }
         let pi = leader_index_from_target_id(target_id.unwrap());
-        // Albion's mode banishes crests; it does not trigger their Last Words.
         let targets: Vec<i64> = self.p(pi).emblems.iter().map(|e| e.entity_id).collect();
         for eid in targets {
             self.remove_emblem_instance(pi, eid, "banish");

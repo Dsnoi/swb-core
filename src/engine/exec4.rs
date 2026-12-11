@@ -162,12 +162,12 @@ impl Engine {
         }
     }
 
-    fn left_play_md(snap: &Val, def: Card, owner: i64, cause: &'static str) -> crate::val::Dict {
+    fn left_play_md(snap: &Val, def: Card, card_type: &'static str, owner: i64, cause: &'static str) -> crate::val::Dict {
         dict! {
             "source" => snap.clone(),
             "definition" => Val::Card(def),
             "card_id" => def.card_id,
-            "card_type" => Val::Str(def.card_type.clone()),
+            "card_type" => card_type,
             "owner" => owner,
             "cause" => cause,
         }
@@ -203,7 +203,7 @@ impl Engine {
         }
         let mut ev = GameEvent::new(EventType::EntityLeftPlay, owner);
         ev.source_id = Some(eid);
-        ev.metadata = Self::left_play_md(&snap, def, owner, "return_to_hand");
+        ev.metadata = Self::left_play_md(&snap, def, entity.effective_card_type(), owner, "return_to_hand");
         self.emit(ev);
     }
 
@@ -247,7 +247,7 @@ impl Engine {
         self.emit(ev);
         let mut ev = GameEvent::new(EventType::EntityLeftPlay, owner);
         ev.source_id = Some(eid);
-        ev.metadata = Self::left_play_md(&snap, def, owner, "return_to_deck");
+        ev.metadata = Self::left_play_md(&snap, def, entity.effective_card_type(), owner, "return_to_deck");
         self.emit(ev);
     }
 
@@ -273,10 +273,10 @@ impl Engine {
             }
         }
         for (id, amount) in alloc {
-            self.apply_damage(None, Some(id), amount, DamageType::Effect, controller, None);
+            self.execute_effect_damage(fid, Some(id), amount, DamageType::Effect, None);
         }
         if effect.include_leader && remaining > 0 {
-            self.apply_damage(None, None, remaining, DamageType::Effect, controller, Some(tp));
+            self.execute_effect_damage(fid, None, remaining, DamageType::Effect, Some(tp));
         }
     }
 

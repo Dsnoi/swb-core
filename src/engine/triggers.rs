@@ -203,7 +203,7 @@ impl Engine {
     }
 
     fn listener_source_records(&self, ev: &GameEvent) -> Vec<Dict> {
-        if matches!(&ev.listener_sources, Some(v) if v.is_empty()) {
+        if matches!(&ev.listener_sources, Some(v) if v.is_empty()) || !rb().has_listener_event(ev.etype) {
             return vec![];
         }
         let active = if matches!(ev.etype, EventType::TurnStarted | EventType::TurnEnded) {
@@ -235,7 +235,7 @@ impl Engine {
                 }
             }
             for (zo, so, sub, eid, card) in zs {
-                if !card.has_listeners {
+                if !card.listens_to(ev.etype) {
                     continue;
                 }
                 let zone = match zo {
@@ -445,6 +445,12 @@ impl Engine {
                 return false;
             }
         }
+        if let Some(want) = f.health_decreased {
+            let decreased = md.get("health_delta").and_then(|v| v.as_int()).unwrap_or(0) < 0;
+            if decreased != want {
+                return false;
+            }
+        }
         if event_type == "card_fused" {
             return match md.get("material_definitions") {
                 Some(Val::List(defs)) => defs.iter().any(|d| match d {
@@ -480,11 +486,12 @@ impl Engine {
         };
         let cost_changed = md.get("cost_changed").map_or(false, |v| v.truthy());
         let departed_type_added = md.get("departed_type_added") == Some(&Val::Bool(true));
+        let card_type = md.get("card_type").and_then(|v| v.as_str());
         match source {
             Val::Card(c) => event_filter_matches(
                 f,
                 Some(c),
-                &EventSourceView { departed_type_added, ..Default::default() },
+                &EventSourceView { departed_type_added, card_type, ..Default::default() },
                 kws.as_deref(),
                 enhanced,
                 cost_changed,
@@ -510,7 +517,7 @@ impl Engine {
                     BoardCard::Amulet(a) => event_filter_matches(
                         f,
                         Some(a.definition),
-                        &EventSourceView::default(),
+                        &EventSourceView { card_type: Some("护符"), ..Default::default() },
                         kws.as_deref(),
                         enhanced,
                         cost_changed,
@@ -531,7 +538,7 @@ impl Engine {
             other => event_filter_matches(
                 f,
                 other.card_definition(),
-                &EventSourceView::default(),
+                &EventSourceView { departed_type_added, card_type, ..Default::default() },
                 kws.as_deref(),
                 enhanced,
                 cost_changed,
@@ -744,6 +751,7 @@ impl Engine {
             );
             let f = &mut self.state.effect_stack[fi];
             f.event_source_entity_id = bsrc;
+            f.ability_source_oid = None;
             f.emblem_batch_id = Some(bid);
             f.emblem_activation_owner = Some(pi);
             f.emblem_activation_entity_id = Some(ei.entity_id);
